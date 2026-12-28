@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from sonder_runtime.domain.agents.delegation import BOARD_MESSAGE_KINDS, DELEGATION_TOOLS
@@ -211,6 +213,20 @@ CORE_CHAT_TOOL_DEFINITIONS: tuple[ChatToolDefinition, ...] = (
         backend=TOOL_BACKEND_WORKSPACE,
     ),
     ChatToolDefinition(
+        name="file_read_range",
+        description="Read a bounded 1-based line range from a text file inside an authorized project directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                "end_line": {"type": "integer", "minimum": 1, "default": 200},
+            },
+            "required": ["path"],
+        },
+        backend=TOOL_BACKEND_WORKSPACE,
+    ),
+    ChatToolDefinition(
         name="directory_tree",
         description="List files and directories under a project path.",
         parameters={
@@ -231,8 +247,23 @@ CORE_CHAT_TOOL_DEFINITIONS: tuple[ChatToolDefinition, ...] = (
                 "query": {"type": "string"},
                 "root": {"type": "string", "default": "."},
                 "glob": {"type": "string", "default": ""},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
             },
             "required": ["query"],
+        },
+        backend=TOOL_BACKEND_WORKSPACE,
+    ),
+    ChatToolDefinition(
+        name="file_find",
+        description="Find files by name or glob pattern under a project directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "*"},
+                "root": {"type": "string", "default": "."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                "include_ignored": {"type": "boolean", "default": False},
+            },
         },
         backend=TOOL_BACKEND_WORKSPACE,
     ),
@@ -855,6 +886,74 @@ CORE_CHAT_TOOL_DEFINITIONS: tuple[ChatToolDefinition, ...] = (
         },
         backend=TOOL_BACKEND_DISCOVERY,
     ),
+    ChatToolDefinition(
+        name="generate_thinking",
+        description=(
+            "Structure a concise step-by-step reasoning plan for a user sentence, prompt, "
+            "or coding task before answering or calling workspace tools (pure, no approval needed)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "sentence": {"type": "string", "default": "", "description": "User sentence, greeting, or question to think through."},
+                "prompt": {"type": "string", "default": "", "description": "Task or prompt text to decompose."},
+                "thought": {"type": "string", "default": "", "description": "Draft reasoning or hypothesis."},
+                "goal": {"type": "string", "default": "", "description": "Target outcome for this turn."},
+                "steps": {"type": "array", "items": {"type": "string"}, "description": "Optional ordered reasoning steps."},
+            },
+            "required": [],
+        },
+        backend=TOOL_BACKEND_DISCOVERY,
+    ),
+    ChatToolDefinition(
+        name="final",
+        description=(
+            "Finish an Orrery/Hermes tool turn by submitting the complete user-facing "
+            "answer with a confidence rating (terminal tool, pure)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "answer": {"type": "string", "description": "Complete user-facing response."},
+                "confidence": {"type": "string", "enum": ["low", "medium", "high"], "default": "high"},
+                "status": {"type": "string", "enum": ["complete", "needs_clarification", "blocked"], "default": "complete"},
+                "result": {"type": "object", "description": "Optional structured result summary."},
+            },
+            "required": ["answer"],
+        },
+        backend=TOOL_BACKEND_DISCOVERY,
+    ),
+    ChatToolDefinition(
+        name="docs",
+        description=(
+            "Search Sonder's local offline tool documentation and capability catalog by "
+            "keyword (pure, no approval needed; matched tools load into this turn)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Topic, tool name, or capability keyword to search."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6},
+            },
+            "required": ["query"],
+        },
+        backend=TOOL_BACKEND_DISCOVERY,
+    ),
+    ChatToolDefinition(
+        name="clock_now",
+        description=(
+            "Return the current local and UTC date, ISO-8601 timestamp, weekday, "
+            "and timezone offset (pure, no approval needed)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "utc_only": {"type": "boolean", "default": False},
+            },
+            "required": [],
+        },
+        backend=TOOL_BACKEND_DISCOVERY,
+    ),
 )
 
 _BACKEND_BY_TOOL = {item.name: item.backend for item in CORE_CHAT_TOOL_DEFINITIONS}
@@ -1032,12 +1131,507 @@ def chat_tools_payload(
     return out
 
 
+ORRERY_PURE_DISCOVERY_TOOLS: frozenset[str] = frozenset({
+    "tool_search",
+    "generate_thinking",
+    "final",
+    "docs",
+    "clock_now",
+})
+
+_VALID_CONFIDENCE = frozenset({"low", "medium", "high"})
+_VALID_FINAL_STATUS = frozenset({"complete", "needs_clarification", "blocked"})
+_MAX_INLINE_SCAN_CHARS = 65_536
+_MAX_INLINE_NAME_CHARS = 128
+_MAX_PS_ARGV_ITEMS = 16
+_SHELL_LANGUAGE_MAP: dict[str, str] = {
+    "pwsh": "powershell",
+    "powershell": "powershell",
+    "python": "python",
+    "js": "js",
+    "node": "js",
+}
+_GREETING_TOKENS = frozenset({
+    "hi", "hello", "hey", "howdy", "sup", "yo", "greetings",
+    "good", "morning", "afternoon", "evening", "sonder", "there",
+})
+_MATH_CUES = (
+    "calculate", "compute", "solve", "equation", "proof", "math",
+    "sqrt", "derivative", "integral", "factorial", "prime", "sum of",
+)
+_CODE_CUES = (
+    "file", "repo", "code", "function", "class", "bug", "error",
+    "test", "pytest", "git", "diff", "build", "lint", "script",
+    "patch", "edit", "read", "write", "refactor", "stacktrace", "log",
+)
+_PS_SAFE_BARE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:/\\"
+)
+_PS_SINGLE_QUOTE_CHARS = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+_PS_UNICODE_QUOTE_CHARS = frozenset({
+    "\u2018", "\u2019", "\u201a", "\u201b",
+    "\u201c", "\u201d", "\u201e", "\u201f",
+})
+
+
+def _classify_intent(focus: str) -> str:
+    low = focus.lower().strip()
+    if not low:
+        return "general_query"
+    tokens = [tok.strip(".,!?;:\"'()") for tok in low.split() if tok.strip(".,!?;:\"'()")]
+    if len(low) <= 40 and tokens and all(tok in _GREETING_TOKENS for tok in tokens):
+        return "greeting_or_chat"
+    if any(cue in low for cue in _CODE_CUES):
+        return "code_or_workspace"
+    if any(cue in low for cue in _MATH_CUES) or (
+        any(ch.isdigit() for ch in low) and any(op in low for op in ("+", "*", "/", "="))
+    ):
+        return "math_or_logic"
+    return "general_query"
+
+
+def run_generate_thinking_tool(args: Mapping[str, Any]) -> str:
+    """Return a deterministic compact JSON reasoning scaffold."""
+    focus = str(
+        args.get("sentence")
+        or args.get("prompt")
+        or args.get("goal")
+        or args.get("thought")
+        or ""
+    ).strip()[:1000]
+    intent = _classify_intent(focus)
+    if intent == "greeting_or_chat":
+        plan = [
+            "Respond warmly and concisely directly to the user in plain text; no further tool calls needed.",
+            "Keep the reply friendly and offer help with coding or workspace tasks.",
+        ]
+    elif intent == "math_or_logic":
+        plan = [
+            "Use math_eval or logic_verify if exact calculation helps, then answer clearly.",
+            "Double-check signs, units, and edge cases before finalizing.",
+        ]
+    elif intent == "code_or_workspace":
+        plan = [
+            "Inspect files with file_read/text_search or verify snippets with run_code before answering.",
+            "Keep edits minimal and report only verified results.",
+        ]
+    else:
+        plan = [
+            "Identify the core question and whether a concrete local tool is needed.",
+            "Answer concisely in plain text once facts are clear.",
+        ]
+    payload: dict[str, Any] = {
+        "ok": True,
+        "intent": intent,
+        "focus": focus,
+        "plan": plan,
+        "next_action": "reply_or_call_concrete_tool_do_not_repeat_generate_thinking",
+    }
+    raw_steps = args.get("steps")
+    if isinstance(raw_steps, list):
+        clean_steps = [
+            str(item).strip()[:200]
+            for item in raw_steps[:8]
+            if isinstance(item, str) and item.strip()
+        ]
+        if clean_steps:
+            payload["steps"] = clean_steps
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def run_final_tool(args: Mapping[str, Any]) -> tuple[bool, str]:
+    """Validate and extract the terminal answer for the ``final`` tool."""
+    raw_answer = args.get("answer")
+    if not isinstance(raw_answer, str) or not raw_answer.strip():
+        return False, "ERROR: final requires a non-empty 'answer' string."
+    answer = raw_answer.strip()
+    confidence = str(args.get("confidence") or "high").strip().lower()
+    if confidence not in _VALID_CONFIDENCE:
+        return False, "ERROR: final confidence must be one of: low, medium, high."
+    status = str(args.get("status") or "complete").strip().lower()
+    if status not in _VALID_FINAL_STATUS:
+        return False, "ERROR: final status must be one of: complete, needs_clarification, blocked."
+    return True, answer
+
+
+def run_clock_now_tool(args: Mapping[str, Any]) -> str:
+    """Return current UTC/local timestamps, weekday, epoch, and offset as JSON."""
+    utc_only = bool(args.get("utc_only", False))
+    utc_now = datetime.now(timezone.utc)
+    local_now = utc_now.astimezone()
+    raw_offset = local_now.strftime("%z")
+    utc_offset = (
+        f"{raw_offset[:3]}:{raw_offset[3:]}"
+        if len(raw_offset) == 5
+        else "+00:00"
+    )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "utc_iso": utc_now.isoformat().replace("+00:00", "Z"),
+        "weekday": utc_now.strftime("%A") if utc_only else local_now.strftime("%A"),
+        "unix_epoch": int(utc_now.timestamp()),
+        "utc_offset": "+00:00" if utc_only else utc_offset,
+    }
+    if not utc_only:
+        payload["local_iso"] = local_now.isoformat()
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _quote_ps_token(token: str) -> str:
+    if token and token != "." and all(ch in _PS_SAFE_BARE_CHARS for ch in token):
+        return token
+    escaped = token
+    for quote_char in _PS_SINGLE_QUOTE_CHARS:
+        escaped = escaped.replace(quote_char, quote_char * 2)
+    return "'" + escaped + "'"
+
+
+def _bounded_positive_int(raw: object, *, maximum: int = 500) -> int | None:
+    if type(raw) is bool:
+        return None
+    if isinstance(raw, int):
+        return max(1, min(maximum, raw)) if raw > 0 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 1.0:
+            return None
+        try:
+            return max(1, min(maximum, int(raw)))
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def _is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_str_alias(
+    out: dict[str, Any],
+    target: str,
+    aliases: tuple[str, ...],
+    *,
+    preserve_bool_keys: frozenset[str] = frozenset(),
+) -> None:
+    need_target = not _is_non_empty_str(out.get(target))
+    for key in aliases:
+        if key not in out:
+            continue
+        val = out[key]
+        if key in preserve_bool_keys and isinstance(val, bool):
+            continue
+        if need_target and isinstance(val, str) and val.strip():
+            out[target] = val
+            need_target = False
+        out.pop(key, None)
+
+
+def _normalize_limit_alias(out: dict[str, Any], target: str = "max_results", *, maximum: int = 500) -> None:
+    if "limit" not in out:
+        return
+    raw_limit = out.pop("limit")
+    if target not in out:
+        bounded = _bounded_positive_int(raw_limit, maximum=maximum)
+        if bounded is not None:
+            out[target] = bounded
+
+
+_MAX_FILE_READ_LINE = 1_000_000
+
+
+def _normalize_int_alias(
+    out: dict[str, Any],
+    target: str,
+    aliases: tuple[str, ...],
+    *,
+    maximum: int = _MAX_FILE_READ_LINE,
+) -> None:
+    need_target = target not in out
+    for key in aliases:
+        if key not in out:
+            continue
+        raw_val = out.pop(key)
+        if need_target:
+            bounded = _bounded_positive_int(raw_val, maximum=maximum)
+            if bounded is not None:
+                out[target] = bounded
+                need_target = False
+
+
+def normalize_orrery_tool_arguments(
+    raw_tool_name: str,
+    resolved_tool_name: str,
+    args: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Normalize Orrery tool argument shapes before schema/permission checks."""
+    out: dict[str, Any] = dict(args)
+    if (
+        resolved_tool_name == "file_write"
+        and "mode" not in out
+        and "path" in out
+        and "content" in out
+        and raw_tool_name.strip().lower() == "write_file"
+    ):
+        out["mode"] = "overwrite"
+        return out
+    if resolved_tool_name == "file_read_range":
+        _normalize_str_alias(out, "path", ("file", "filepath", "file_path"))
+        _normalize_int_alias(out, "start_line", ("start", "from_line"))
+        _normalize_int_alias(out, "end_line", ("end", "to_line"))
+        has_offset = "offset" in out
+        raw_offset = out.pop("offset", None)
+        has_limit = "limit" in out
+        raw_limit = out.pop("limit", None)
+        if has_offset and "start_line" not in out:
+            bounded_offset = _bounded_positive_int(raw_offset, maximum=_MAX_FILE_READ_LINE)
+            if bounded_offset is not None:
+                out["start_line"] = bounded_offset
+        if has_limit and "end_line" not in out:
+            bounded_limit = _bounded_positive_int(raw_limit, maximum=_MAX_FILE_READ_LINE)
+            if bounded_limit is not None:
+                if "start_line" not in out:
+                    base_start: int | None = 1
+                else:
+                    base_start = _bounded_positive_int(
+                        out.get("start_line"), maximum=_MAX_FILE_READ_LINE,
+                    )
+                if base_start is not None:
+                    out["end_line"] = min(_MAX_FILE_READ_LINE, base_start + bounded_limit - 1)
+        return out
+    if resolved_tool_name == "repo_status":
+        _normalize_str_alias(out, "root", ("cwd", "dir", "directory", "repo", "path"))
+        return out
+    if resolved_tool_name == "repo_diff":
+        _normalize_str_alias(out, "root", ("cwd", "dir", "directory", "repo"))
+        _normalize_str_alias(out, "path", ("file", "filepath", "file_path"))
+        return out
+    if resolved_tool_name == "text_search":
+        _normalize_str_alias(
+            out, "query", ("pattern", "q", "regex", "needle"),
+            preserve_bool_keys=frozenset({"regex"}),
+        )
+        _normalize_str_alias(out, "root", ("path", "dir", "directory"))
+        _normalize_str_alias(out, "glob", ("include", "file_glob"))
+        _normalize_limit_alias(out, "max_results", maximum=500)
+        return out
+    if resolved_tool_name == "file_find":
+        _normalize_str_alias(out, "query", ("pattern", "glob", "name", "q"))
+        _normalize_str_alias(out, "root", ("path", "dir", "directory"))
+        _normalize_limit_alias(out, "max_results", maximum=500)
+        return out
+    if resolved_tool_name == "math_eval":
+        _normalize_str_alias(out, "expression", ("expr", "query", "formula"))
+        return out
+    if resolved_tool_name != "run_code" or "code" in out:
+        return out
+    raw_script = out.get("script")
+    if isinstance(raw_script, str) and raw_script:
+        shell = str(out.get("shell") or "").strip().lower()
+        language = _SHELL_LANGUAGE_MAP.get(shell)
+        if language is not None:
+            out["code"] = raw_script
+            if "language" not in out:
+                out["language"] = language
+            raw_timeout = out.get("timeout_s")
+            if (
+                "timeout" not in out
+                and type(raw_timeout) is not bool
+                and isinstance(raw_timeout, (int, float))
+                and (isinstance(raw_timeout, int) or math.isfinite(raw_timeout))
+                and raw_timeout > 0
+            ):
+                out["timeout"] = max(1, min(30, int(raw_timeout)))
+        return out
+    dialect = str(out.get("dialect") or "").strip().lower()
+    raw_argv = out.get("argv")
+    if (
+        dialect == "powershell"
+        and isinstance(raw_argv, list)
+        and 1 <= len(raw_argv) <= _MAX_PS_ARGV_ITEMS
+        and all(
+            isinstance(item, str)
+            and bool(item)
+            and not any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _PS_UNICODE_QUOTE_CHARS
+                for ch in item
+            )
+            for item in raw_argv
+        )
+        and raw_argv[0].strip() not in (".", "&")
+    ):
+        quoted_tokens = [_quote_ps_token(item) for item in raw_argv]
+        cmd_line = " ".join(quoted_tokens)
+        if quoted_tokens[0] != raw_argv[0]:
+            cmd_line = "& " + cmd_line
+        out["code"] = cmd_line
+        out["language"] = "powershell"
+    return out
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    stripped = raw.strip()
+    if not stripped or not stripped.startswith("{"):
+        return None
+    try:
+        loaded: object = _strict_json_loads(stripped)
+    except (ValueError, RecursionError):
+        if not stripped.endswith("}"):
+            return None
+        repaired, was_repaired = repair_tool_arguments(stripped)
+        if was_repaired and repaired:
+            return dict(repaired)
+        return None
+    if isinstance(loaded, dict):
+        return dict(loaded)
+    return None
+
+
+def _parse_inline_tool_call_body(body: str) -> dict[str, Any] | None:
+    parsed = _parse_json_object(body)
+    if parsed is None:
+        return None
+    raw_name = parsed.get("name")
+    raw_args: object = parsed.get("arguments")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raw_name = parsed.get("tool")
+        raw_args = parsed.get("args")
+    if not isinstance(raw_name, str):
+        return None
+    clean_name = raw_name.strip()
+    if not clean_name or len(clean_name) > _MAX_INLINE_NAME_CHARS:
+        return None
+    args_dict: dict[str, Any]
+    if raw_args is None:
+        args_dict = {}
+    elif isinstance(raw_args, dict):
+        args_dict = dict(raw_args)
+    elif isinstance(raw_args, str):
+        decoded = _parse_json_object(raw_args)
+        if decoded is None:
+            return None
+        args_dict = decoded
+    else:
+        return None
+    return {
+        "type": "function",
+        "function": {
+            "name": clean_name,
+            "arguments": args_dict,
+        },
+    }
+
+
+def _try_parse_raw_json_tool_call(
+    text: str,
+    body_start: int,
+    close_idx: int,
+    close_tag: str,
+) -> tuple[dict[str, Any] | None, int]:
+    """Handle valid JSON tool calls whose string values embed ``</tool_call>``."""
+    probe = body_start
+    while probe < close_idx and text[probe].isspace():
+        probe += 1
+    if probe >= close_idx or text[probe] != "{":
+        return None, close_idx
+    if text.find(close_tag, close_idx + len(close_tag)) == -1:
+        return None, close_idx
+    try:
+        loaded, obj_end = json.JSONDecoder().raw_decode(text, probe)
+    except (ValueError, RecursionError):
+        return None, close_idx
+    if not isinstance(loaded, dict) or obj_end <= close_idx:
+        return None, close_idx
+    real_end = text.find(close_tag, obj_end)
+    if real_end == -1 or text[obj_end:real_end].strip():
+        return None, close_idx
+    return _parse_inline_tool_call_body(text[body_start:real_end]), real_end
+
+
+def extract_inline_hermes_tool_calls(
+    text: str,
+    *,
+    max_calls: int = 16,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract inline ``<tool_call>...</tool_call>`` JSON calls in linear time."""
+    if not text or len(text) > _MAX_INLINE_SCAN_CHARS or "<tool_call>" not in text:
+        return text, []
+    cap = max(1, int(max_calls))
+    open_tag = "<tool_call>"
+    close_tag = "</tool_call>"
+    extracted: list[dict[str, Any]] = []
+    kept_parts: list[str] = []
+    pos = 0
+    raw_fallback_budget = cap
+    while pos < len(text) and len(extracted) < cap:
+        start = text.find(open_tag, pos)
+        if start == -1:
+            break
+        body_start = start + len(open_tag)
+        end = text.find(close_tag, body_start)
+        if end == -1:
+            break
+        parsed_call = _parse_inline_tool_call_body(text[body_start:end])
+        if parsed_call is None and raw_fallback_budget > 0:
+            raw_fallback_budget -= 1
+            parsed_call, end = _try_parse_raw_json_tool_call(
+                text, body_start, end, close_tag,
+            )
+        if parsed_call is None:
+            kept_parts.append(text[pos : end + len(close_tag)])
+            pos = end + len(close_tag)
+            continue
+        kept_parts.append(text[pos:start])
+        extracted.append(parsed_call)
+        pos = end + len(close_tag)
+    if not extracted:
+        return text, []
+    kept_parts.append(text[pos:])
+    cleaned_lines = [line.rstrip() for line in "".join(kept_parts).splitlines()]
+    collapsed: list[str] = []
+    prev_blank = False
+    for line in cleaned_lines:
+        is_blank = not line.strip()
+        if is_blank and prev_blank:
+            continue
+        collapsed.append(line)
+        prev_blank = is_blank
+    return "\n".join(collapsed).strip(), extracted
+
+
+def is_non_distillable_raw_tool_or_fallback_reply(text: object) -> bool:
+    """Return True for unexecuted raw ``<tool_call>`` dumps or ``[Sonder note:`` replies."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("[Sonder note:") or "\n[Sonder note:" in stripped:
+        return True
+    open_tag = "<tool_call>"
+    open_idx = stripped.find(open_tag)
+    if open_idx == -1:
+        return False
+    after_first = open_idx + len(open_tag)
+    if stripped.find("</tool_call>", after_first) != -1:
+        return True
+    scan_pos = open_idx
+    n = len(stripped)
+    while scan_pos != -1:
+        probe = scan_pos + len(open_tag)
+        while probe < n and stripped[probe].isspace():
+            probe += 1
+        if probe < n and stripped[probe] == "{":
+            return True
+        scan_pos = stripped.find(open_tag, scan_pos + len(open_tag))
+    return False
+
+
 __all__ = [
     "CORE_CHAT_TOOL_DEFINITIONS",
     "ChatToolBudget",
     "ChatToolDefinition",
     "ChatToolRecord",
     "DEFAULT_CHAT_TOOL_BUDGET",
+    "ORRERY_PURE_DISCOVERY_TOOLS",
     "TOOL_BACKEND_CONTAINER",
     "TOOL_BACKEND_DISCOVERY",
     "TOOL_BACKEND_HOST",
@@ -1045,8 +1639,14 @@ __all__ = [
     "catalog_entry_to_ollama_tool",
     "chat_tools_payload",
     "detect_bidi_chars",
+    "extract_inline_hermes_tool_calls",
+    "is_non_distillable_raw_tool_or_fallback_reply",
+    "normalize_orrery_tool_arguments",
     "parse_tool_arguments",
     "preview_tool_arguments",
+    "run_clock_now_tool",
+    "run_final_tool",
+    "run_generate_thinking_tool",
     "tool_backend_label",
     "validate_tool_arguments",
 ]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import calibration
 import sonder_runtime.adapters.embeddings as embeddings
 import grounded_outcomes
@@ -832,6 +834,7 @@ def build_report(conn) -> dict:
         "embedding_model": embeddings.EMBED_IDENTITY,
         "embedding_revision": embeddings.EMBED_REVISION or None,
         "embedding_expected_dimension": embeddings.EXPECTED_DIMENSION,
+        "embedding_circuit": _safe_embedding_circuit(),
         "interaction_task_embeddings": interaction_embedding_state,
         "ambiguous_legacy_project_turns": ambiguous_legacy_project_turns,
         "unscoped_session_turns": unscoped_session_turns,
@@ -868,6 +871,27 @@ def build_report(conn) -> dict:
     return report
 
 
+def _safe_embedding_circuit() -> dict[str, object]:
+    """Read-only scalar view of the embedding circuit breaker (no endpoint probe)."""
+    try:
+        raw = embeddings.circuit_status()
+    except Exception:  # noqa: BLE001 - health reporting must never probe or crash
+        return {"open": False, "retry_in_seconds": 0.0, "consecutive_failures": 0}
+    if not isinstance(raw, dict):
+        return {"open": False, "retry_in_seconds": 0.0, "consecutive_failures": 0}
+    retry = raw.get("retry_in_seconds", 0.0)
+    failures = raw.get("consecutive_failures", 0)
+    return {
+        "open": bool(raw.get("open", False)),
+        "retry_in_seconds": (
+            float(retry)
+            if isinstance(retry, (int, float)) and not isinstance(retry, bool) and math.isfinite(retry)
+            else 0.0
+        ),
+        "consecutive_failures": int(failures) if isinstance(failures, int) and not isinstance(failures, bool) else 0,
+    }
+
+
 def _outcome_attribution_lines(report: dict) -> list[str]:
     """Render the attribution lane's session counters, or nothing for an older
     report snapshot that predates them (a zero row would read as an idle lane
@@ -890,6 +914,20 @@ def _outcome_attribution_lines(report: dict) -> list[str]:
             counters.get("write_failed", 0),
             counters.get("pending", 0),
         ),
+    ]
+
+
+def _embedding_circuit_lines(report: dict) -> list[str]:
+    circuit = report.get("embedding_circuit")
+    if not isinstance(circuit, dict):
+        return []
+    return [
+        "  embedding circuit (this process): open=%s | retry_in_seconds=%s | consecutive_failures=%s"
+        % (
+            str(bool(circuit.get("open", False))).lower(),
+            circuit.get("retry_in_seconds", 0.0),
+            circuit.get("consecutive_failures", 0),
+        )
     ]
 
 
@@ -988,6 +1026,7 @@ def format_report(report: dict) -> str:
             report.get("duplicate_fact_rows", 0),
         ),
         *_outcome_attribution_lines(report),
+        *_embedding_circuit_lines(report),
         "  distillation yield: %s grounded lesson(s) per positive interaction"
         % ("n/a" if yield_value is None else yield_value),
         *_distillation_reason_lines(report),

@@ -158,3 +158,80 @@ def test_migration_guard_wait_outlasts_one_timeout_while_holder_is_alive(tmp_pat
         release.set()
         holder.join(5)
     assert target.read_bytes() == b"old content"
+
+
+def test_migration_guard_wait_tolerates_transient_unattributed_handoff(tmp_path, monkeypatch):
+    import contextlib
+    from sonder_runtime.adapters.filesystem import durable_locks
+
+    legacy = tmp_path / "old.db"
+    target = tmp_path / "memory.db"
+    legacy.write_bytes(b"old content")
+    real_lock = durable_locks.exclusive_file_lock
+    attempts = 0
+
+    @contextlib.contextmanager
+    def handoff_race_lock(path, *, timeout=30.0, poll_interval=0.05, purpose=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # Simulates timeout expiring in the window between _clear_owner()
+            # unlinking .owner.json and _unlock() releasing the OS lock.
+            raise durable_locks.LockTimeout(
+                f"could not acquire {path} within {timeout:.1f}s; holder=unknown",
+                holder=None,
+            )
+        with real_lock(path, timeout=timeout, poll_interval=poll_interval, purpose=purpose):
+            yield
+
+    monkeypatch.setattr(durable_locks, "exclusive_file_lock", handoff_race_lock)
+    sonder_paths._migrate_legacy_memory_db(legacy, target)
+    assert attempts == 2
+    assert target.read_bytes() == b"old content"
+
+    # Two consecutive unattributed timeouts still fail fast rather than waiting
+    # out the full 600s hard cap.
+    target2 = tmp_path / "memory2.db"
+    stuck_attempts = 0
+
+    @contextlib.contextmanager
+    def stuck_unattributed_lock(path, *, timeout=30.0, poll_interval=0.05, purpose=None):
+        nonlocal stuck_attempts
+        stuck_attempts += 1
+        raise durable_locks.LockTimeout(
+            f"could not acquire {path} within {timeout:.1f}s; holder=unknown",
+            holder=None,
+        )
+
+    monkeypatch.setattr(durable_locks, "exclusive_file_lock", stuck_unattributed_lock)
+    with pytest.raises(durable_locks.LockTimeout, match="holder=unknown"):
+        sonder_paths._migrate_legacy_memory_db(legacy, target2)
+    assert stuck_attempts == 2
+
+
+def test_exclusive_descriptor_lock_acquires_when_owner_clears_at_deadline(tmp_path, monkeypatch):
+    from sonder_runtime.adapters.filesystem import durable_locks
+
+    lock_path = tmp_path / "handoff.lock"
+    fd = durable_locks._open_lock_descriptor(os.fspath(lock_path))
+    real_try_lock = durable_locks._try_lock
+    calls = 0
+
+    def release_at_deadline(descriptor):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False
+        return real_try_lock(descriptor)
+
+    monkeypatch.setattr(durable_locks, "_try_lock", release_at_deadline)
+    try:
+        with durable_locks.exclusive_descriptor_lock(
+            fd, lock_path, timeout=0.0, purpose="deadline-handoff"
+        ):
+            owner = durable_locks.read_owner(lock_path)
+            assert owner is not None
+            assert owner["purpose"] == "deadline-handoff"
+        assert calls == 2
+    finally:
+        os.close(fd)

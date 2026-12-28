@@ -482,6 +482,18 @@ _ACCOUNT_GLOBAL_STATE_REFUSALS: dict[str, str] = {
         "refused /master_cancel: account-scoped task state is not available for "
         "global fleet cancellation."
     ),
+    "retained_agents_discover": (
+        "refused /retained_agents_discover: account-scoped callers cannot "
+        "inspect global retained agents."
+    ),
+    "retained_agent_send": (
+        "refused /retained_agent_send: account-scoped callers cannot send "
+        "retained-agent messages."
+    ),
+    "retained_agent_receive": (
+        "refused /retained_agent_receive: account-scoped callers cannot "
+        "receive retained-agent messages."
+    ),
 }
 
 

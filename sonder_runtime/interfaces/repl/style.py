@@ -1248,6 +1248,7 @@ class StatusState:
     project: str = "default"
     elevated: bool = False
     elevated_reason: str = ""
+    mode_short: str = ""
 
 
 def _coerce(state: Any, cls):

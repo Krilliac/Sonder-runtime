@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from sonder_runtime.adapters.extensions.memory_limits import NativeExtensionMemoryLimiter
+from sonder_runtime.adapters.git_mutation_guard import guard_snapshot
 from sonder_runtime.domain.resilience import GLOBAL_CIRCUIT_BREAKER, GLOBAL_TELEMETRY
 
 
-def runtime_resilience_check() -> dict[str, Any]:
+def runtime_resilience_check(probe_key: str | None = None) -> dict[str, Any]:
     """Return bounded telemetry of model retries, context compactions, arg repairs, loop breaks, and open circuits."""
     telem = GLOBAL_TELEMETRY.snapshot()
     cb = GLOBAL_CIRCUIT_BREAKER.snapshot()
@@ -18,15 +20,24 @@ def runtime_resilience_check() -> dict[str, Any]:
         recommendations.append("Repeated identical tool calls were intercepted; call plan_fallback to switch strategies earlier.")
     if counters.get("model_call_failed", 0) > counters.get("model_call_recovered", 0):
         recommendations.append("Unrecovered model-call failures occurred; verify local inference endpoints (:11438 / :11437) with sonder-stack.ps1 -Action Status.")
-    if cb.get("open_circuits"):
-        recommendations.append(f"Active circuit breakers open: {', '.join(sorted(cb['open_circuits']))}.")
-    return {
+    open_keys = sorted((cb.get("open_circuits") or {}).keys())
+    if open_keys:
+        recommendations.append(f"Active circuit breakers open: {', '.join(open_keys)}.")
+    result: dict[str, Any] = {
         "ok": True,
-        "healthy": not bool(cb.get("open_circuits")),
+        "healthy": not bool(open_keys),
         "telemetry": telem,
         "circuit_breaker": cb,
+        "git_mutation_guard": guard_snapshot(redact_paths=True),
+        "extension_containment": NativeExtensionMemoryLimiter().containment_capabilities(),
         "recommendations": recommendations,
     }
+    if probe_key:
+        result["probe"] = {
+            "key": probe_key,
+            "open": GLOBAL_CIRCUIT_BREAKER.is_open(probe_key),
+        }
+    return result
 
 
 __all__ = ["runtime_resilience_check"]

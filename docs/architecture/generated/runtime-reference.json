@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+    "catalog_digest": "e6625af98c3a27511042bc659fd56c6387583596118b1c7365db13f17e2854c9",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+      "catalog_digest": "e6625af98c3a27511042bc659fd56c6387583596118b1c7365db13f17e2854c9",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -98,6 +98,17 @@
         "1.0"
       ],
       "tools": [
+        {
+          "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "acceleration_statusArguments",
+            "type": "object"
+          },
+          "name": "acceleration_status"
+        },
         {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "effects": [],
@@ -4708,6 +4719,45 @@
           "name": "improve_function"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "chat_template": {
+                "default": "",
+                "title": "Chat Template",
+                "type": "string"
+              },
+              "model_id": {
+                "default": "",
+                "title": "Model Id",
+                "type": "string"
+              },
+              "principal_sha256": {
+                "title": "Principal Sha256",
+                "type": "string"
+              },
+              "scope_sha256": {
+                "title": "Scope Sha256",
+                "type": "string"
+              },
+              "tokenizer": {
+                "default": "",
+                "title": "Tokenizer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_sha256",
+              "scope_sha256"
+            ],
+            "title": "inspect_kv_prefix_hintArguments",
+            "type": "object"
+          },
+          "name": "inspect_kv_prefix_hint"
+        },
+        {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "effects": [],
           "execution_class": "unknown",
@@ -6022,6 +6072,38 @@
           "name": "model_fanout_synthesize"
         },
         {
+          "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "last_prompt": {
+                "default": "",
+                "title": "Last Prompt",
+                "type": "string"
+              },
+              "last_tool": {
+                "default": "",
+                "title": "Last Tool",
+                "type": "string"
+              },
+              "outcome": {
+                "default": "ok",
+                "title": "Outcome",
+                "type": "string"
+              },
+              "top_k": {
+                "default": 3,
+                "title": "Top K",
+                "type": "integer"
+              }
+            },
+            "title": "next_promptArguments",
+            "type": "object"
+          },
+          "name": "next_prompt"
+        },
+        {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
           "effects": [],
           "execution_class": "unknown",
@@ -6535,6 +6617,52 @@
           "name": "plan_fallback"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "blocks": {
+                "title": "Blocks",
+                "type": "integer"
+              },
+              "ccd1_us_per_group": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ccd1 Us Per Group"
+              },
+              "format": {
+                "title": "Format",
+                "type": "string"
+              },
+              "igpu_available": {
+                "default": false,
+                "title": "Igpu Available",
+                "type": "boolean"
+              },
+              "training_active": {
+                "default": true,
+                "title": "Training Active",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "format",
+              "blocks"
+            ],
+            "title": "plan_w2_repack_tierArguments",
+            "type": "object"
+          },
+          "name": "plan_w2_repack_tier"
+        },
+        {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
           "effects": [],
           "execution_class": "unknown",
@@ -6649,6 +6777,17 @@
             "type": "object"
           },
           "name": "post_to_board"
+        },
+        {
+          "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "prediction_reprompt_statusArguments",
+            "type": "object"
+          },
+          "name": "prediction_reprompt_status"
         },
         {
           "description": "List learned user preferences that shape future responses.",
@@ -7315,6 +7454,18 @@
           "execution_class": "unknown",
           "input_schema": {
             "properties": {
+              "changed_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Changed File"
+              },
               "glob": {
                 "default": "*",
                 "title": "Glob",
@@ -7480,7 +7631,7 @@
           "name": "report_progress"
         },
         {
-          "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network.",
+          "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network. Optional ``query``\nreranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).",
           "effects": [],
           "execution_class": "unknown",
           "input_schema": {
@@ -7530,16 +7681,162 @@
                 "title": "Path",
                 "type": "string"
               },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
               "token": {
                 "default": "",
                 "title": "Token",
                 "type": "string"
+              },
+              "top_k": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Top K"
               }
             },
             "title": "repository_symbol_indexArguments",
             "type": "object"
           },
           "name": "repository_symbol_index"
+        },
+        {
+          "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "default": "status",
+                "title": "Action",
+                "type": "string"
+              },
+              "allow_empty": {
+                "default": false,
+                "title": "Allow Empty",
+                "type": "boolean"
+              },
+              "branch": {
+                "default": "",
+                "title": "Branch",
+                "type": "string"
+              },
+              "delay_seconds": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Delay Seconds"
+              },
+              "dependencies": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dependencies"
+              },
+              "head_sha": {
+                "default": "",
+                "title": "Head Sha",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "max_reprompts": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Max Reprompts"
+              },
+              "objective": {
+                "default": "",
+                "title": "Objective",
+                "type": "string"
+              },
+              "relpath": {
+                "default": "",
+                "title": "Relpath",
+                "type": "string"
+              },
+              "repo": {
+                "default": "",
+                "title": "Repo",
+                "type": "string"
+              },
+              "resume_prompt": {
+                "default": "",
+                "title": "Resume Prompt",
+                "type": "string"
+              },
+              "scope_id": {
+                "default": "",
+                "title": "Scope Id",
+                "type": "string"
+              },
+              "session_id": {
+                "default": "",
+                "title": "Session Id",
+                "type": "string"
+              },
+              "subgoal_id": {
+                "default": "",
+                "title": "Subgoal Id",
+                "type": "string"
+              },
+              "task_id": {
+                "default": "",
+                "title": "Task Id",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "default": 1800.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "watch_id": {
+                "default": "",
+                "title": "Watch Id",
+                "type": "string"
+              }
+            },
+            "title": "reprompt_watchArguments",
+            "type": "object"
+          },
+          "name": "reprompt_watch"
         },
         {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
@@ -10113,6 +10410,16 @@
       "tool": ""
     },
     {
+      "aliases": [],
+      "category": "runtime",
+      "name": "/acceleration_status",
+      "native": false,
+      "params": [],
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status.",
+      "tool": "acceleration_status"
+    },
+    {
       "aliases": [
         "/accepted",
         "/used",
@@ -10503,14 +10810,12 @@
       "tool": ""
     },
     {
-      "aliases": [
-        "/masterstatus"
-      ],
+      "aliases": [],
       "category": "agents",
       "name": "/agents",
       "native": true,
       "params": [],
-      "risk": "safe",
+      "risk": "mutation",
       "summary": "Inspect live and recent agent activity.",
       "tool": ""
     },
@@ -15415,6 +15720,16 @@
       "tool": ""
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/hooks",
+      "native": true,
+      "params": [],
+      "risk": "mutation",
+      "summary": "list, explain, add, or remove lifecycle reprompt hooks",
+      "tool": ""
+    },
+    {
       "aliases": [
         "/inspectimage"
       ],
@@ -15523,6 +15838,47 @@
       "risk": "execution",
       "summary": "Propose a guarded improvement to ONE function, shown as a diff.",
       "tool": "improve_function"
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/inspect_kv_prefix_hint",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "principal_sha256",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "scope_sha256",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "model_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "tokenizer",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "chat_template",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable).",
+      "tool": "inspect_kv_prefix_hint"
     },
     {
       "aliases": [
@@ -16397,6 +16753,16 @@
       "tool": "master_status"
     },
     {
+      "aliases": [],
+      "category": "runtime",
+      "name": "/masterstatus",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "show read-only live master/subagent status",
+      "tool": ""
+    },
+    {
       "aliases": [
         "/convergence"
       ],
@@ -16620,6 +16986,18 @@
       "risk": "safe",
       "summary": "Search local lessons, facts, sessions, and recent interactions.",
       "tool": "memory_search"
+    },
+    {
+      "aliases": [
+        "/promotions"
+      ],
+      "category": "diagnostics",
+      "name": "/memorycandidates",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "preview pending grounded memory promotion candidates",
+      "tool": ""
     },
     {
       "aliases": [],
@@ -17026,6 +17404,51 @@
       "risk": "safe",
       "summary": "start a fresh conversation thread (forget this chat's history)",
       "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/next",
+      "native": true,
+      "params": [],
+      "risk": "mutation",
+      "summary": "list, preview, or run predicted next prompts",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/next_prompt",
+      "native": false,
+      "params": [
+        {
+          "default": "",
+          "name": "last_prompt",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "last_tool",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "ok",
+          "name": "outcome",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 3,
+          "name": "top_k",
+          "required": false,
+          "type": "int"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Predict ranked, redacted next follow-up prompts from recent turn context.",
+      "tool": "next_prompt"
     },
     {
       "aliases": [],
@@ -17564,6 +17987,47 @@
     },
     {
       "aliases": [],
+      "category": "diagnostics",
+      "name": "/plan_w2_repack_tier",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "format",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "blocks",
+          "required": true,
+          "type": "int"
+        },
+        {
+          "default": true,
+          "name": "training_active",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": false,
+          "name": "igpu_available",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": null,
+          "name": "ccd1_us_per_group",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable).",
+      "tool": "plan_w2_repack_tier"
+    },
+    {
+      "aliases": [],
       "category": "memory",
       "name": "/playbook_note",
       "native": false,
@@ -17677,6 +18141,26 @@
       "tool": "post_to_board"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/prediction",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "read-only prediction, KV-prefix hook, RePrompt & W2 bundle status",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "runtime",
+      "name": "/prediction_reprompt_status",
+      "native": false,
+      "params": [],
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1).",
+      "tool": "prediction_reprompt_status"
+    },
+    {
       "aliases": [
         "/preference",
         "/preferences"
@@ -17711,6 +18195,16 @@
       "risk": "safe",
       "summary": "List learned user preferences that shape future responses.",
       "tool": "preferences_status"
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/prewarm",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status",
+      "tool": ""
     },
     {
       "aliases": [
@@ -17920,6 +18414,16 @@
       "params": [],
       "risk": "safe",
       "summary": "List, show, or locate the editable system/agent prompt files; reload re-reads them.",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/providers",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "show model provider bindings, workers, and fallback health",
       "tool": ""
     },
     {
@@ -18528,6 +19032,12 @@
           "type": "str"
         },
         {
+          "default": null,
+          "name": "changed_file",
+          "required": false,
+          "type": "str"
+        },
+        {
           "default": 200,
           "name": "max_files",
           "required": false,
@@ -18756,11 +19266,152 @@
           "name": "extra_roots",
           "required": false,
           "type": "str"
+        },
+        {
+          "default": "",
+          "name": "query",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "top_k",
+          "required": false,
+          "type": "str"
         }
       ],
       "risk": "safe",
       "summary": "Build a bounded read-only declaration index inside one guarded repository.",
       "tool": "repository_symbol_index"
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/reprompt",
+      "native": true,
+      "params": [],
+      "risk": "mutation",
+      "summary": "unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/reprompt_watch",
+      "native": false,
+      "params": [
+        {
+          "default": "status",
+          "name": "action",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "kind",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "objective",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "max_reprompts",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "repo",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "branch",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "head_sha",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "task_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "relpath",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "delay_seconds",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 1800.0,
+          "name": "timeout_seconds",
+          "required": false,
+          "type": "num"
+        },
+        {
+          "default": false,
+          "name": "allow_empty",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": "",
+          "name": "resume_prompt",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "watch_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "subgoal_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "session_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "scope_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "dependencies",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+      "tool": "reprompt_watch"
     },
     {
       "aliases": [
@@ -21445,6 +22096,16 @@
       "tool": "vision_analyze"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/watch",
+      "native": true,
+      "params": [],
+      "risk": "mutation",
+      "summary": "inspect or arm bounded asynchronous task wakeup watches",
+      "tool": ""
+    },
+    {
       "aliases": [
         "/forecast"
       ],
@@ -24089,15 +24750,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 276,
-    "commands": 400,
+    "capabilities": 282,
+    "commands": 415,
     "configuration": 338,
     "events": 43,
-    "native_tools": 95,
+    "native_tools": 97,
     "schemas": 4,
-    "tools": 276
+    "tools": 282
   },
-  "digest": "70bddab0479a32a38981328ba28f9d8417ce338747e3635d9da56ee627f73a3e",
+  "digest": "da619cce9b928a75cdd6f339d42fd37292d1477217086f588fd4fdb4b2c8cc2e",
   "events": [
     {
       "name": "session.started",
@@ -26551,6 +27212,40 @@
       }
     },
     {
+      "description": "Predict ranked, redacted next follow-up prompts (read-only)",
+      "name": "next_prompt",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
       "description": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path.",
       "name": "output_digest",
       "parameters": {
@@ -26951,6 +27646,102 @@
         "required": [
           "pattern"
         ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches",
+      "name": "reprompt_watch",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "arm_reprompt",
+              "watch",
+              "pause",
+              "resume",
+              "cancel",
+              "set_dag",
+              "dag_status"
+            ],
+            "type": "string"
+          },
+          "allow_empty": {
+            "type": "boolean"
+          },
+          "branch": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "delay_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "dependencies": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 24,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "head_sha": {
+            "maxLength": 40,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ci",
+              "task",
+              "file",
+              "timer"
+            ],
+            "type": "string"
+          },
+          "max_reprompts": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "objective": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "relpath": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 201,
+            "type": "string"
+          },
+          "resume_prompt": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "subgoal_id": {
+            "maxLength": 24,
+            "type": "string"
+          },
+          "task_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "watch_id": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
         "type": "object"
       }
     },
@@ -27651,9 +28442,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+    "catalog_digest": "e6625af98c3a27511042bc659fd56c6387583596118b1c7365db13f17e2854c9",
     "client": {
-      "digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+      "digest": "e6625af98c3a27511042bc659fd56c6387583596118b1c7365db13f17e2854c9",
       "events": [
         {
           "name": "approval.denied",
@@ -28820,6 +29611,7 @@
         "schema": "sonder-tool-schema-selection-v1",
         "summary_first": true,
         "visible_names": [
+          "acceleration_status",
           "access_request_preview",
           "activity_status",
           "admin_accounts",
@@ -28942,6 +29734,7 @@
           "hardware_profile",
           "image_inspect",
           "improve_function",
+          "inspect_kv_prefix_hint",
           "isolated_run",
           "json_patch",
           "language_matrix",
@@ -28981,6 +29774,7 @@
           "model_fanout_resume",
           "model_fanout_status",
           "model_fanout_synthesize",
+          "next_prompt",
           "npu_status",
           "offload",
           "ollama_pool_admin_status",
@@ -28996,10 +29790,12 @@
           "permission_policy",
           "permission_rule_set",
           "plan_fallback",
+          "plan_w2_repack_tier",
           "playbook_note",
           "playbook_read",
           "policy_explain",
           "post_to_board",
+          "prediction_reprompt_status",
           "preferences_status",
           "process_list",
           "process_memory_risk_inspect",
@@ -29021,6 +29817,7 @@
           "repo_status",
           "report_progress",
           "repository_symbol_index",
+          "reprompt_watch",
           "route_request",
           "run_code",
           "run_project",
@@ -29104,6 +29901,11 @@
         "schema": "sonder-tool-summary-v1",
         "summary_first": true,
         "tools": [
+          {
+            "name": "acceleration_status",
+            "schema_available": true,
+            "summary": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts."
+          },
           {
             "name": "access_request_preview",
             "schema_available": true,
@@ -29715,6 +30517,11 @@
             "summary": "Propose a guarded improvement to ONE function, shown as a diff.\n\nAsks the model for exactly one function -- the transformation shape it is\nreliable at -- and splices only that function back. The change is then run\nthrough the guards this project measured catching plausible-but-wrong edits\nthat passed a green test suite: a comment-only diff, a rewritten\nreturn/raise (a contract change), an invented numeric restriction, a\ndefaulted lookup turned strict, a net-new print, and a deletion below 75%\nof the original. A candidate that trips any guard is rejected with the\nreason, not applied.\n\nReturns the unified diff and the verdict. With apply=False (the default)\nnothing is written -- read the diff and decide. With apply=True the file is\nwritten through the same guarded file path as every other write, so root\nand approval gates apply. Auto-routes the tier by request kind when tier is\nempty."
           },
           {
+            "name": "inspect_kv_prefix_hint",
+            "schema_available": true,
+            "summary": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths."
+          },
+          {
             "name": "isolated_run",
             "schema_available": true,
             "summary": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof."
@@ -29910,6 +30717,11 @@
             "summary": "Locally synthesize one completed fanout's exact, complete answer previews.\n\nThis is a read-only, owner-scoped operation. It requires at least two\nanswered results whose stored-preview truncation truth is known and false.\nThe default is the configured local code model; an explicit synth_model\nmust be a currently discovered local model that declares chat/completion\ncapability. The synthesis and provider reasoning are never persisted."
           },
           {
+            "name": "next_prompt",
+            "schema_available": true,
+            "summary": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history."
+          },
+          {
             "name": "npu_status",
             "schema_available": true,
             "summary": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator."
@@ -29985,6 +30797,11 @@
             "summary": "Classify a tool or command failure and return ranked, policy-safe alternative tools and recovery strategies."
           },
           {
+            "name": "plan_w2_repack_tier",
+            "schema_available": true,
+            "summary": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training."
+          },
+          {
             "name": "playbook_note",
             "schema_available": true,
             "summary": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically."
@@ -30003,6 +30820,11 @@
             "name": "post_to_board",
             "schema_available": true,
             "summary": "Post a peer-to-peer coordination message (with optional @handle mentions) to the run board."
+          },
+          {
+            "name": "prediction_reprompt_status",
+            "schema_available": true,
+            "summary": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts."
           },
           {
             "name": "preferences_status",
@@ -30107,7 +30929,12 @@
           {
             "name": "repository_symbol_index",
             "schema_available": true,
-            "summary": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network."
+            "summary": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network. Optional ``query``\nreranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates)."
+          },
+          {
+            "name": "reprompt_watch",
+            "schema_available": true,
+            "summary": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."
           },
           {
             "name": "route_request",
@@ -30487,6 +31314,17 @@
         ]
       },
       "tools": [
+        {
+          "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "acceleration_statusArguments",
+            "type": "object"
+          },
+          "name": "acceleration_status"
+        },
         {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "effects": [],
@@ -35097,6 +35935,45 @@
           "name": "improve_function"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "chat_template": {
+                "default": "",
+                "title": "Chat Template",
+                "type": "string"
+              },
+              "model_id": {
+                "default": "",
+                "title": "Model Id",
+                "type": "string"
+              },
+              "principal_sha256": {
+                "title": "Principal Sha256",
+                "type": "string"
+              },
+              "scope_sha256": {
+                "title": "Scope Sha256",
+                "type": "string"
+              },
+              "tokenizer": {
+                "default": "",
+                "title": "Tokenizer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_sha256",
+              "scope_sha256"
+            ],
+            "title": "inspect_kv_prefix_hintArguments",
+            "type": "object"
+          },
+          "name": "inspect_kv_prefix_hint"
+        },
+        {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "effects": [],
           "execution_class": "unknown",
@@ -36411,6 +37288,38 @@
           "name": "model_fanout_synthesize"
         },
         {
+          "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "last_prompt": {
+                "default": "",
+                "title": "Last Prompt",
+                "type": "string"
+              },
+              "last_tool": {
+                "default": "",
+                "title": "Last Tool",
+                "type": "string"
+              },
+              "outcome": {
+                "default": "ok",
+                "title": "Outcome",
+                "type": "string"
+              },
+              "top_k": {
+                "default": 3,
+                "title": "Top K",
+                "type": "integer"
+              }
+            },
+            "title": "next_promptArguments",
+            "type": "object"
+          },
+          "name": "next_prompt"
+        },
+        {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
           "effects": [],
           "execution_class": "unknown",
@@ -36924,6 +37833,52 @@
           "name": "plan_fallback"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "blocks": {
+                "title": "Blocks",
+                "type": "integer"
+              },
+              "ccd1_us_per_group": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ccd1 Us Per Group"
+              },
+              "format": {
+                "title": "Format",
+                "type": "string"
+              },
+              "igpu_available": {
+                "default": false,
+                "title": "Igpu Available",
+                "type": "boolean"
+              },
+              "training_active": {
+                "default": true,
+                "title": "Training Active",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "format",
+              "blocks"
+            ],
+            "title": "plan_w2_repack_tierArguments",
+            "type": "object"
+          },
+          "name": "plan_w2_repack_tier"
+        },
+        {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
           "effects": [],
           "execution_class": "unknown",
@@ -37038,6 +37993,17 @@
             "type": "object"
           },
           "name": "post_to_board"
+        },
+        {
+          "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "prediction_reprompt_statusArguments",
+            "type": "object"
+          },
+          "name": "prediction_reprompt_status"
         },
         {
           "description": "List learned user preferences that shape future responses.",
@@ -37704,6 +38670,18 @@
           "execution_class": "unknown",
           "input_schema": {
             "properties": {
+              "changed_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Changed File"
+              },
               "glob": {
                 "default": "*",
                 "title": "Glob",
@@ -37869,7 +38847,7 @@
           "name": "report_progress"
         },
         {
-          "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network.",
+          "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network. Optional ``query``\nreranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).",
           "effects": [],
           "execution_class": "unknown",
           "input_schema": {
@@ -37919,16 +38897,162 @@
                 "title": "Path",
                 "type": "string"
               },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
               "token": {
                 "default": "",
                 "title": "Token",
                 "type": "string"
+              },
+              "top_k": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Top K"
               }
             },
             "title": "repository_symbol_indexArguments",
             "type": "object"
           },
           "name": "repository_symbol_index"
+        },
+        {
+          "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "default": "status",
+                "title": "Action",
+                "type": "string"
+              },
+              "allow_empty": {
+                "default": false,
+                "title": "Allow Empty",
+                "type": "boolean"
+              },
+              "branch": {
+                "default": "",
+                "title": "Branch",
+                "type": "string"
+              },
+              "delay_seconds": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Delay Seconds"
+              },
+              "dependencies": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dependencies"
+              },
+              "head_sha": {
+                "default": "",
+                "title": "Head Sha",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "max_reprompts": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Max Reprompts"
+              },
+              "objective": {
+                "default": "",
+                "title": "Objective",
+                "type": "string"
+              },
+              "relpath": {
+                "default": "",
+                "title": "Relpath",
+                "type": "string"
+              },
+              "repo": {
+                "default": "",
+                "title": "Repo",
+                "type": "string"
+              },
+              "resume_prompt": {
+                "default": "",
+                "title": "Resume Prompt",
+                "type": "string"
+              },
+              "scope_id": {
+                "default": "",
+                "title": "Scope Id",
+                "type": "string"
+              },
+              "session_id": {
+                "default": "",
+                "title": "Session Id",
+                "type": "string"
+              },
+              "subgoal_id": {
+                "default": "",
+                "title": "Subgoal Id",
+                "type": "string"
+              },
+              "task_id": {
+                "default": "",
+                "title": "Task Id",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "default": 1800.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "watch_id": {
+                "default": "",
+                "title": "Watch Id",
+                "type": "string"
+              }
+            },
+            "title": "reprompt_watchArguments",
+            "type": "object"
+          },
+          "name": "reprompt_watch"
         },
         {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
@@ -41640,6 +42764,15 @@
     ],
     "mcp": {
       "tools": [
+        {
+          "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+          "inputSchema": {
+            "properties": {},
+            "title": "acceleration_statusArguments",
+            "type": "object"
+          },
+          "name": "acceleration_status"
+        },
         {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "inputSchema": {
@@ -45986,6 +47119,43 @@
           "name": "improve_function"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+          "inputSchema": {
+            "properties": {
+              "chat_template": {
+                "default": "",
+                "title": "Chat Template",
+                "type": "string"
+              },
+              "model_id": {
+                "default": "",
+                "title": "Model Id",
+                "type": "string"
+              },
+              "principal_sha256": {
+                "title": "Principal Sha256",
+                "type": "string"
+              },
+              "scope_sha256": {
+                "title": "Scope Sha256",
+                "type": "string"
+              },
+              "tokenizer": {
+                "default": "",
+                "title": "Tokenizer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_sha256",
+              "scope_sha256"
+            ],
+            "title": "inspect_kv_prefix_hintArguments",
+            "type": "object"
+          },
+          "name": "inspect_kv_prefix_hint"
+        },
+        {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "inputSchema": {
             "properties": {
@@ -47220,6 +48390,36 @@
           "name": "model_fanout_synthesize"
         },
         {
+          "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+          "inputSchema": {
+            "properties": {
+              "last_prompt": {
+                "default": "",
+                "title": "Last Prompt",
+                "type": "string"
+              },
+              "last_tool": {
+                "default": "",
+                "title": "Last Tool",
+                "type": "string"
+              },
+              "outcome": {
+                "default": "ok",
+                "title": "Outcome",
+                "type": "string"
+              },
+              "top_k": {
+                "default": 3,
+                "title": "Top K",
+                "type": "integer"
+              }
+            },
+            "title": "next_promptArguments",
+            "type": "object"
+          },
+          "name": "next_prompt"
+        },
+        {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
           "inputSchema": {
             "properties": {
@@ -47703,6 +48903,50 @@
           "name": "plan_fallback"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+          "inputSchema": {
+            "properties": {
+              "blocks": {
+                "title": "Blocks",
+                "type": "integer"
+              },
+              "ccd1_us_per_group": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ccd1 Us Per Group"
+              },
+              "format": {
+                "title": "Format",
+                "type": "string"
+              },
+              "igpu_available": {
+                "default": false,
+                "title": "Igpu Available",
+                "type": "boolean"
+              },
+              "training_active": {
+                "default": true,
+                "title": "Training Active",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "format",
+              "blocks"
+            ],
+            "title": "plan_w2_repack_tierArguments",
+            "type": "object"
+          },
+          "name": "plan_w2_repack_tier"
+        },
+        {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
           "inputSchema": {
             "properties": {
@@ -47809,6 +49053,15 @@
             "type": "object"
           },
           "name": "post_to_board"
+        },
+        {
+          "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+          "inputSchema": {
+            "properties": {},
+            "title": "prediction_reprompt_statusArguments",
+            "type": "object"
+          },
+          "name": "prediction_reprompt_status"
         },
         {
           "description": "List learned user preferences that shape future responses.",
@@ -48441,6 +49694,18 @@
           "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
           "inputSchema": {
             "properties": {
+              "changed_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Changed File"
+              },
               "glob": {
                 "default": "*",
                 "title": "Glob",
@@ -48600,7 +49865,7 @@
           "name": "report_progress"
         },
         {
-          "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network.",
+          "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network. Optional ``query``\nreranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).",
           "inputSchema": {
             "properties": {
               "approval": {
@@ -48648,16 +49913,160 @@
                 "title": "Path",
                 "type": "string"
               },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
               "token": {
                 "default": "",
                 "title": "Token",
                 "type": "string"
+              },
+              "top_k": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Top K"
               }
             },
             "title": "repository_symbol_indexArguments",
             "type": "object"
           },
           "name": "repository_symbol_index"
+        },
+        {
+          "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+          "inputSchema": {
+            "properties": {
+              "action": {
+                "default": "status",
+                "title": "Action",
+                "type": "string"
+              },
+              "allow_empty": {
+                "default": false,
+                "title": "Allow Empty",
+                "type": "boolean"
+              },
+              "branch": {
+                "default": "",
+                "title": "Branch",
+                "type": "string"
+              },
+              "delay_seconds": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Delay Seconds"
+              },
+              "dependencies": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dependencies"
+              },
+              "head_sha": {
+                "default": "",
+                "title": "Head Sha",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "max_reprompts": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Max Reprompts"
+              },
+              "objective": {
+                "default": "",
+                "title": "Objective",
+                "type": "string"
+              },
+              "relpath": {
+                "default": "",
+                "title": "Relpath",
+                "type": "string"
+              },
+              "repo": {
+                "default": "",
+                "title": "Repo",
+                "type": "string"
+              },
+              "resume_prompt": {
+                "default": "",
+                "title": "Resume Prompt",
+                "type": "string"
+              },
+              "scope_id": {
+                "default": "",
+                "title": "Scope Id",
+                "type": "string"
+              },
+              "session_id": {
+                "default": "",
+                "title": "Session Id",
+                "type": "string"
+              },
+              "subgoal_id": {
+                "default": "",
+                "title": "Subgoal Id",
+                "type": "string"
+              },
+              "task_id": {
+                "default": "",
+                "title": "Task Id",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "default": 1800.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "watch_id": {
+                "default": "",
+                "title": "Watch Id",
+                "type": "string"
+              }
+            },
+            "title": "reprompt_watchArguments",
+            "type": "object"
+          },
+          "name": "reprompt_watch"
         },
         {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
@@ -51050,6 +52459,18 @@
     },
     "openai": {
       "tools": [
+        {
+          "function": {
+            "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+            "name": "acceleration_status",
+            "parameters": {
+              "properties": {},
+              "title": "acceleration_statusArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
         {
           "function": {
             "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
@@ -55763,6 +57184,46 @@
         },
         {
           "function": {
+            "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+            "name": "inspect_kv_prefix_hint",
+            "parameters": {
+              "properties": {
+                "chat_template": {
+                  "default": "",
+                  "title": "Chat Template",
+                  "type": "string"
+                },
+                "model_id": {
+                  "default": "",
+                  "title": "Model Id",
+                  "type": "string"
+                },
+                "principal_sha256": {
+                  "title": "Principal Sha256",
+                  "type": "string"
+                },
+                "scope_sha256": {
+                  "title": "Scope Sha256",
+                  "type": "string"
+                },
+                "tokenizer": {
+                  "default": "",
+                  "title": "Tokenizer",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "principal_sha256",
+                "scope_sha256"
+              ],
+              "title": "inspect_kv_prefix_hintArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
             "name": "isolated_run",
             "parameters": {
@@ -57114,6 +58575,39 @@
         },
         {
           "function": {
+            "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+            "name": "next_prompt",
+            "parameters": {
+              "properties": {
+                "last_prompt": {
+                  "default": "",
+                  "title": "Last Prompt",
+                  "type": "string"
+                },
+                "last_tool": {
+                  "default": "",
+                  "title": "Last Tool",
+                  "type": "string"
+                },
+                "outcome": {
+                  "default": "ok",
+                  "title": "Outcome",
+                  "type": "string"
+                },
+                "top_k": {
+                  "default": 3,
+                  "title": "Top K",
+                  "type": "integer"
+                }
+              },
+              "title": "next_promptArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
             "name": "npu_status",
             "parameters": {
@@ -57642,6 +59136,53 @@
         },
         {
           "function": {
+            "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+            "name": "plan_w2_repack_tier",
+            "parameters": {
+              "properties": {
+                "blocks": {
+                  "title": "Blocks",
+                  "type": "integer"
+                },
+                "ccd1_us_per_group": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Ccd1 Us Per Group"
+                },
+                "format": {
+                  "title": "Format",
+                  "type": "string"
+                },
+                "igpu_available": {
+                  "default": false,
+                  "title": "Igpu Available",
+                  "type": "boolean"
+                },
+                "training_active": {
+                  "default": true,
+                  "title": "Training Active",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "format",
+                "blocks"
+              ],
+              "title": "plan_w2_repack_tierArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
             "name": "playbook_note",
             "parameters": {
@@ -57755,6 +59296,18 @@
                 "text"
               ],
               "title": "post_to_boardArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+            "name": "prediction_reprompt_status",
+            "parameters": {
+              "properties": {},
+              "title": "prediction_reprompt_statusArguments",
               "type": "object"
             }
           },
@@ -58441,6 +59994,18 @@
             "name": "repo_ranked_map",
             "parameters": {
               "properties": {
+                "changed_file": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Changed File"
+                },
                 "glob": {
                   "default": "*",
                   "title": "Glob",
@@ -58611,7 +60176,7 @@
         },
         {
           "function": {
-            "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network.",
+            "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network. Optional ``query``\nreranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).",
             "name": "repository_symbol_index",
             "parameters": {
               "properties": {
@@ -58660,13 +60225,160 @@
                   "title": "Path",
                   "type": "string"
                 },
+                "query": {
+                  "default": "",
+                  "title": "Query",
+                  "type": "string"
+                },
                 "token": {
                   "default": "",
                   "title": "Token",
                   "type": "string"
+                },
+                "top_k": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Top K"
                 }
               },
               "title": "repository_symbol_indexArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+            "name": "reprompt_watch",
+            "parameters": {
+              "properties": {
+                "action": {
+                  "default": "status",
+                  "title": "Action",
+                  "type": "string"
+                },
+                "allow_empty": {
+                  "default": false,
+                  "title": "Allow Empty",
+                  "type": "boolean"
+                },
+                "branch": {
+                  "default": "",
+                  "title": "Branch",
+                  "type": "string"
+                },
+                "delay_seconds": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Delay Seconds"
+                },
+                "dependencies": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Dependencies"
+                },
+                "head_sha": {
+                  "default": "",
+                  "title": "Head Sha",
+                  "type": "string"
+                },
+                "kind": {
+                  "default": "",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "max_reprompts": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Max Reprompts"
+                },
+                "objective": {
+                  "default": "",
+                  "title": "Objective",
+                  "type": "string"
+                },
+                "relpath": {
+                  "default": "",
+                  "title": "Relpath",
+                  "type": "string"
+                },
+                "repo": {
+                  "default": "",
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "resume_prompt": {
+                  "default": "",
+                  "title": "Resume Prompt",
+                  "type": "string"
+                },
+                "scope_id": {
+                  "default": "",
+                  "title": "Scope Id",
+                  "type": "string"
+                },
+                "session_id": {
+                  "default": "",
+                  "title": "Session Id",
+                  "type": "string"
+                },
+                "subgoal_id": {
+                  "default": "",
+                  "title": "Subgoal Id",
+                  "type": "string"
+                },
+                "task_id": {
+                  "default": "",
+                  "title": "Task Id",
+                  "type": "string"
+                },
+                "timeout_seconds": {
+                  "default": 1800.0,
+                  "title": "Timeout Seconds",
+                  "type": "number"
+                },
+                "watch_id": {
+                  "default": "",
+                  "title": "Watch Id",
+                  "type": "string"
+                }
+              },
+              "title": "reprompt_watchArguments",
               "type": "object"
             }
           },
@@ -61290,17 +63002,26 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "b466921ddaa10939d2b34e118bbd70b3a5df6fecad59c26b09b91ca3523d86b8",
-    "sonder_runtime/application/tools/generated_catalogs.py": "c6c628154532fa13815b9eac8afe5d2594fb2ea3b4eff93ade4432719b142a3a",
-    "sonder_runtime/bootstrap/native_mcp.py": "4ecfc58cb26396b2f89de0f501792931e54ab69bce1ecb47d84aee4f7a24c0b5",
+    "runtime/server.py": "f61c5ae35f531be161c9c7cba62281557f5ac1ecaf02c85f1484bb66bc8ed34e",
+    "sonder_runtime/application/tools/generated_catalogs.py": "1989c564e4154059c629ef13a5d3a8538536c55a3ab7e170782633b8e463c686",
+    "sonder_runtime/bootstrap/native_mcp.py": "000eefd3d60ac413c210b69bfac94541cfa05c02346d3f096b4fcc3d59ab0646",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "664ffc783312fd595025528d5c24fa84d871550ceb70fcada79d4d6b1152c0c1",
+    "sonder_runtime/platform/config.py": "d4f39e0ddbb17d47e871b2e5df9bb61e4fbd6905558e9da76ebaecee5793ec58",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",
   "tools": [
+    {
+      "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+      "name": "acceleration_status",
+      "parameters": {
+        "properties": {},
+        "title": "acceleration_statusArguments",
+        "type": "object"
+      }
+    },
     {
       "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
       "name": "access_request_preview",
@@ -65647,6 +67368,43 @@
       }
     },
     {
+      "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+      "name": "inspect_kv_prefix_hint",
+      "parameters": {
+        "properties": {
+          "chat_template": {
+            "default": "",
+            "title": "Chat Template",
+            "type": "string"
+          },
+          "model_id": {
+            "default": "",
+            "title": "Model Id",
+            "type": "string"
+          },
+          "principal_sha256": {
+            "title": "Principal Sha256",
+            "type": "string"
+          },
+          "scope_sha256": {
+            "title": "Scope Sha256",
+            "type": "string"
+          },
+          "tokenizer": {
+            "default": "",
+            "title": "Tokenizer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_sha256",
+          "scope_sha256"
+        ],
+        "title": "inspect_kv_prefix_hintArguments",
+        "type": "object"
+      }
+    },
+    {
       "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
       "name": "isolated_run",
       "parameters": {
@@ -66881,6 +68639,36 @@
       }
     },
     {
+      "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+      "name": "next_prompt",
+      "parameters": {
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "title": "Last Prompt",
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "title": "Last Tool",
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "title": "Outcome",
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "title": "Top K",
+            "type": "integer"
+          }
+        },
+        "title": "next_promptArguments",
+        "type": "object"
+      }
+    },
+    {
       "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
       "name": "npu_status",
       "parameters": {
@@ -67364,6 +69152,50 @@
       }
     },
     {
+      "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+      "name": "plan_w2_repack_tier",
+      "parameters": {
+        "properties": {
+          "blocks": {
+            "title": "Blocks",
+            "type": "integer"
+          },
+          "ccd1_us_per_group": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ccd1 Us Per Group"
+          },
+          "format": {
+            "title": "Format",
+            "type": "string"
+          },
+          "igpu_available": {
+            "default": false,
+            "title": "Igpu Available",
+            "type": "boolean"
+          },
+          "training_active": {
+            "default": true,
+            "title": "Training Active",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "format",
+          "blocks"
+        ],
+        "title": "plan_w2_repack_tierArguments",
+        "type": "object"
+      }
+    },
+    {
       "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
       "name": "playbook_note",
       "parameters": {
@@ -67468,6 +69300,15 @@
           "text"
         ],
         "title": "post_to_boardArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+      "name": "prediction_reprompt_status",
+      "parameters": {
+        "properties": {},
+        "title": "prediction_reprompt_statusArguments",
         "type": "object"
       }
     },
@@ -68103,6 +69944,18 @@
       "name": "repo_ranked_map",
       "parameters": {
         "properties": {
+          "changed_file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Changed File"
+          },
           "glob": {
             "default": "*",
             "title": "Glob",
@@ -68261,7 +70114,7 @@
       }
     },
     {
-      "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network.",
+      "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network. Optional ``query``\nreranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).",
       "name": "repository_symbol_index",
       "parameters": {
         "properties": {
@@ -68310,13 +70163,157 @@
             "title": "Path",
             "type": "string"
           },
+          "query": {
+            "default": "",
+            "title": "Query",
+            "type": "string"
+          },
           "token": {
             "default": "",
             "title": "Token",
             "type": "string"
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Top K"
           }
         },
         "title": "repository_symbol_indexArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+      "name": "reprompt_watch",
+      "parameters": {
+        "properties": {
+          "action": {
+            "default": "status",
+            "title": "Action",
+            "type": "string"
+          },
+          "allow_empty": {
+            "default": false,
+            "title": "Allow Empty",
+            "type": "boolean"
+          },
+          "branch": {
+            "default": "",
+            "title": "Branch",
+            "type": "string"
+          },
+          "delay_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Delay Seconds"
+          },
+          "dependencies": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dependencies"
+          },
+          "head_sha": {
+            "default": "",
+            "title": "Head Sha",
+            "type": "string"
+          },
+          "kind": {
+            "default": "",
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_reprompts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Reprompts"
+          },
+          "objective": {
+            "default": "",
+            "title": "Objective",
+            "type": "string"
+          },
+          "relpath": {
+            "default": "",
+            "title": "Relpath",
+            "type": "string"
+          },
+          "repo": {
+            "default": "",
+            "title": "Repo",
+            "type": "string"
+          },
+          "resume_prompt": {
+            "default": "",
+            "title": "Resume Prompt",
+            "type": "string"
+          },
+          "scope_id": {
+            "default": "",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "session_id": {
+            "default": "",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "subgoal_id": {
+            "default": "",
+            "title": "Subgoal Id",
+            "type": "string"
+          },
+          "task_id": {
+            "default": "",
+            "title": "Task Id",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 1800.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          },
+          "watch_id": {
+            "default": "",
+            "title": "Watch Id",
+            "type": "string"
+          }
+        },
+        "title": "reprompt_watchArguments",
         "type": "object"
       }
     },

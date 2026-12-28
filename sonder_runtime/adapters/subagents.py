@@ -43,12 +43,13 @@ from ..application.subagents.checkpoint_provenance import (
     CheckpointResumeDecision,
     ChildResumeRefused,
     ProvenanceJournal,
+    resume_receipts,
     resumed_from,
     validate_checkpoint_resume,
     validate_uncheckpointed_resume,
 )
+from ..application.subagents.continuable import ContinuableCheckpoint
 from ..application.subagents.durable_continuation import (
-    ContinuableCheckpoint,
     DurableCancellation,
     DurableContinuationService,
 )
@@ -69,7 +70,8 @@ from .execution.subagent_dispatch_verifier import (
 _LOG = logging.getLogger(__name__)
 _RECOVERABLE = frozenset({SubagentStatus.FAILED, SubagentStatus.TIMED_OUT})
 
-Runner = Callable[[Mapping[str, object], Callable[[Mapping[str, object], str | None], ContinuableCheckpoint], DurableCancellation], str]
+Save = Callable[[Mapping[str, object], str | None], ContinuableCheckpoint]
+Runner = Callable[[Mapping[str, object], Save, DurableCancellation], str]
 
 # Receipt publication follows admission in the spawning thread.  A runner
 # that still has no receipt after this bound fails closed instead of running
@@ -133,7 +135,7 @@ class _DispatchGate:
             raise RuntimeError("subagent dispatch receipt was not published")
 
 
-def _refuse_redispatch(_state, _save, _control) -> str:
+def _refuse_redispatch(_state: Mapping[str, object], _save: Save, _control: DurableCancellation) -> str:
     # A settled dispatch may only return the durably admitted child.  Any
     # service path that would start a runner here would be a second start.
     raise RuntimeError("settled subagent dispatch cannot start a second runner")
@@ -190,6 +192,7 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
         effect_binding_factory: Callable[[SubagentRequest, OperationContext], AuthenticatedWorkerBinding] | None = None,
         dispatch_verifier: DurableSubagentDispatchVerifier | None = None,
         provenance_journal: ProvenanceJournal | None = None,
+        continuation_admission: Callable[[], None] | None = None,
     ) -> None:
         if provider != "local":
             raise UnsupportedSubagentProvider(
@@ -197,7 +200,7 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
             )
         if runner is None and runner_factory is None:
             raise InvalidSubagentRequest("local provider requires a concrete runner")
-        super().__init__(service, runner)
+        super().__init__(service, runner if runner is not None else _refuse_redispatch)
         self._runner_factory = runner_factory
         self._local_service = service
         if effect_binding_factory is not None and not callable(effect_binding_factory):
@@ -218,6 +221,7 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
         self._effect_binding_factory = effect_binding_factory
         self._dispatch_verifier = dispatch_verifier
         self._provenance_journal = provenance_journal
+        self._continuation_admission = continuation_admission
         # Journaled dispatch is serialized per provider, and children whose
         # runner this provider launched are tracked until the runner exits.
         # A repeat spawn of such a child must not compose a fresh binding:
@@ -227,7 +231,13 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
         self._live_runners: set[str] = set()
 
     def register_root(self, root_id: str, budget: SubagentBudget, *, owner_id: str = "") -> None:
+        if self._local_service.record(root_id) is None:
+            self._require_recovered()
         self._local_service.register_root(root_id, budget, owner_id=owner_id)
+
+    def _require_recovered(self) -> None:
+        if self._continuation_admission is not None:
+            self._continuation_admission()
 
     @staticmethod
     def _receipt_wait(context: OperationContext) -> float:
@@ -238,6 +248,19 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
 
     def spawn(self, request: SubagentRequest, context: OperationContext) -> SubagentHandle:
         """Apply request ceilings around the concrete local runner."""
+        if self._effect_binding_factory is not None and request.child_id is not None:
+            with self._dispatch_lock:
+                if request.child_id not in self._live_runners:
+                    existing = self._local_service.record(request.child_id)
+                    if existing is not None and self._resumable(existing, request):
+                        self._local_service.require_parent(request.parent_id)
+                        bounded_ctx = self._local_service.bounded_context(context, request.budget)
+                        resumed_runner = (
+                            self._runner_factory(request, bounded_ctx)
+                            if self._runner_factory else self._runner
+                        )
+                        return self._resume_locked(existing, context, resumed_runner)
+        self._require_recovered()
         self._local_service.require_parent(request.parent_id)
         if request.child_id is None:
             request = replace(request, child_id="child-" + uuid.uuid4().hex)
@@ -249,6 +272,7 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
                 request, context, self._bounded_runner(request, context, runner, None, None),
             )
         child_id = request.child_id
+        assert child_id is not None
         with self._dispatch_lock:
             if child_id in self._live_runners:
                 # Idempotent join: the service returns the live handle for
@@ -311,6 +335,7 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
             return record.recovery_required
         return (
             record.status is SubagentStatus.RUNNING
+            and record.request.child_id is not None
             and not self._local_service.runner_alive(record.request.child_id)
         )
 
@@ -318,12 +343,15 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
         self, record: DurableChildSession, context: OperationContext, runner: Runner,
     ) -> SubagentHandle:
         child_id = record.request.child_id
+        if child_id is None:
+            raise InvalidSubagentRequest("missing durable child id")
         if record.status is SubagentStatus.RUNNING:
             # Raises ContinuationCleanupRequired unless the recorded owner is
             # another, provably dead process.
             record = self._local_service.release_dead_owner(child_id)
         if record.status not in _RECOVERABLE or not record.recovery_required:
             raise InvalidSubagentRequest("child session is not recoverable")
+        self._require_recovered()
         request = record.request
         context = self._local_service.bounded_context(context, request.budget)
         binding = self._effect_binding_factory(request, context)  # type: ignore[misc]
@@ -385,8 +413,9 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
     ) -> Runner:
         budget = request.budget
         child_id = request.child_id
+        assert child_id is not None
 
-        def bounded_runner(state, save, control):
+        def bounded_runner(state: Mapping[str, object], save: Save, control: DurableCancellation) -> str:
             if binding is None:
                 return run(state, save, control)
             try:
@@ -397,10 +426,10 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
                 with self._dispatch_lock:
                     self._live_runners.discard(child_id)
 
-        def run(state, save, control):
+        def run(state: Mapping[str, object], save: Save, control: DurableCancellation) -> str:
             steps = 0
 
-            def bounded_save(next_state, cursor=None):
+            def bounded_save(next_state: Mapping[str, object], cursor: str | None = None) -> ContinuableCheckpoint:
                 nonlocal steps
                 steps += 1
                 if budget.max_steps is not None and steps > budget.max_steps:
@@ -425,12 +454,16 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
                         # A resumed runner consumes receipts settled before
                         # the crash; re-admitting one of them is refused.
                         scope.enter_context(resumed_from(resume))
+                        scoped = resume_receipts()
                         scope.enter_context(settled_receipts({
                             key: receipt.receipt_key
-                            for key, receipt in {
-                                **resume.receipts, **resume.later_receipts,
-                            }.items()
+                            for key, receipt in scoped.items()
                         }))
+                        _LOG.debug(
+                            "subagent resume scoped receipts: checkpoint_receipt_count=%d later_receipt_count=%d",
+                            len(resume.receipts),
+                            len(resume.later_receipts),
+                        )
                     output = runner(state, bounded_save, control)
                     if calls.halted is not None:
                         # The runner handled a refused gateway admission and
@@ -564,17 +597,21 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
                 )
             return admission.receipt()
 
+        def receipt_key(receipt: Mapping[str, object]) -> str:
+            if "admitted_revision" not in receipt:
+                return dispatch_refused_receipt_key(child_id, attempt)
+            revision = receipt["admitted_revision"]
+            if type(revision) is not int:
+                raise EffectJournalError("invalid dispatch admission revision")
+            return dispatch_receipt_key(child_id, revision)
+
         journaled_effect(
             binding,
             operation_id=operation_id,
             idempotency_key=identity["idempotency_key"],
             request=canonical_dispatch_request(request),
             invoke=dispatch,
-            receipt_key=lambda receipt: (
-                dispatch_receipt_key(child_id, receipt["admitted_revision"])
-                if "admitted_revision" in receipt
-                else dispatch_refused_receipt_key(child_id, attempt)
-            ),
+            receipt_key=receipt_key,
             reconciliation=DISPATCH_RECONCILIATION,
             success=lambda receipt: "admitted_revision" in receipt,
         )

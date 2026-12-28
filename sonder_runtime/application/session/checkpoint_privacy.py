@@ -119,7 +119,8 @@ class SessionCheckpointPrivacyService:
             if source_sequence is not None or source_hash is not None:
                 if source_sequence is None or source_hash is None:
                     raise InvalidInput("source_sequence and source_hash must be supplied together")
-                checkpoint.require_fresh(source_sequence, source_hash)
+                if not checkpoint.is_current(source_sequence=source_sequence, source_hash=source_hash):
+                    checkpoint.require_fresh(source_sequence, source_hash)
             return checkpoint
         except (KeyError, TypeError, ValueError) as exc:
             raise IntegrityFailure("durable checkpoint envelope is invalid") from exc

@@ -908,6 +908,69 @@ class SQLiteEffectJournal:
             raise EffectJournalError("checkpoint has an admitted effect without a definitive outcome")
         return actual
 
+    def _recover_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        *,
+        live_workers: Mapping[str, int],
+        max_records: int = 100,
+    ) -> RecoveryDecision:
+        rows = connection.execute(
+            "SELECT intent_id,worker_id,owner_epoch,state FROM effect_journal WHERE run_id=? "
+            "AND state IN (?,?) ORDER BY sequence LIMIT ?",
+            (run_id, EffectState.INTENT.value, EffectState.UNCERTAIN.value, max_records + 1),
+        ).fetchall()
+        if len(rows) > max_records:
+            raise EffectJournalError("effect recovery exceeds bounded page")
+        selected = rows
+        # An intent that was never observed past its admission point may
+        # be reattached to the exact live owner.  Once an effect has been
+        # marked UNCERTAIN, however, the process may have crossed the
+        # external side-effect boundary before it died.  Treating that
+        # row as reattachable would let a recovered worker invoke it a
+        # second time.  Uncertainty therefore remains a reconciliation
+        # requirement even when the old worker identity still appears
+        # live.
+        attached = tuple(
+            str(row[0]) for row in selected
+            if str(row[3]) == EffectState.INTENT.value
+            and live_workers.get(str(row[1])) == int(row[2])
+        )
+        orphaned = tuple(
+            str(row[0]) for row in selected
+            if str(row[3]) != EffectState.INTENT.value
+            or live_workers.get(str(row[1])) != int(row[2])
+        )
+        for intent_id in orphaned:
+            if connection.execute(
+                "UPDATE effect_journal SET state=?,detail=? WHERE intent_id=? "
+                "AND state IN (?,?)",
+                (EffectState.UNCERTAIN.value, "effect requires reconciliation after restart", intent_id,
+                 EffectState.INTENT.value, EffectState.UNCERTAIN.value),
+            ).rowcount:
+                chain.append_row(connection, intent_id)
+        if orphaned:
+            self._live_latches.add(run_id)
+            connection.execute(
+                "UPDATE effect_owner SET recovery_required=1 WHERE run_id=?",
+                (run_id,),
+            )
+            action = "reconcile"
+            detail = "unresolved effects require explicit reconciliation"
+        elif attached:
+            action = "reattach"
+            detail = "confirmed live owner may continue its existing intent"
+        else:
+            action = "resume"
+            detail = "no unresolved effects"
+        high_water = int(connection.execute(
+            "SELECT COALESCE(MAX(sequence),0) FROM effect_journal WHERE run_id=?",
+            (run_id,),
+        ).fetchone()[0])
+        return RecoveryDecision(run_id, action, attached + orphaned,
+                                high_water, detail)
+
     def recover(self, run_id: str, *, live_workers: Mapping[str, int], max_records: int = 100) -> RecoveryDecision:
         if isinstance(max_records, bool) or not 1 <= max_records <= 10_000:
             raise ValueError("max_records must be within 1..10000")
@@ -919,60 +982,9 @@ class SQLiteEffectJournal:
             raise ValueError("live worker epochs must be an authenticated mapping")
         with self._lock, self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute(
-                "SELECT intent_id,worker_id,owner_epoch,state FROM effect_journal WHERE run_id=? "
-                "AND state IN (?,?) ORDER BY sequence LIMIT ?",
-                (run_id, EffectState.INTENT.value, EffectState.UNCERTAIN.value, max_records + 1),
-            ).fetchall()
-            if len(rows) > max_records:
-                raise EffectJournalError("effect recovery exceeds bounded page")
-            selected = rows
-            # An intent that was never observed past its admission point may
-            # be reattached to the exact live owner.  Once an effect has been
-            # marked UNCERTAIN, however, the process may have crossed the
-            # external side-effect boundary before it died.  Treating that
-            # row as reattachable would let a recovered worker invoke it a
-            # second time.  Uncertainty therefore remains a reconciliation
-            # requirement even when the old worker identity still appears
-            # live.
-            attached = tuple(
-                str(row[0]) for row in selected
-                if str(row[3]) == EffectState.INTENT.value
-                and live_workers.get(str(row[1])) == int(row[2])
+            return self._recover_in_transaction(
+                connection, run_id, live_workers=live_workers, max_records=max_records,
             )
-            orphaned = tuple(
-                str(row[0]) for row in selected
-                if str(row[3]) != EffectState.INTENT.value
-                or live_workers.get(str(row[1])) != int(row[2])
-            )
-            for intent_id in orphaned:
-                if connection.execute(
-                    "UPDATE effect_journal SET state=?,detail=? WHERE intent_id=? "
-                    "AND state IN (?,?)",
-                    (EffectState.UNCERTAIN.value, "effect requires reconciliation after restart", intent_id,
-                     EffectState.INTENT.value, EffectState.UNCERTAIN.value),
-                ).rowcount:
-                    chain.append_row(connection, intent_id)
-            if orphaned:
-                self._live_latches.add(run_id)
-                connection.execute(
-                    "UPDATE effect_owner SET recovery_required=1 WHERE run_id=?",
-                    (run_id,),
-                )
-                action = "reconcile"
-                detail = "unresolved effects require explicit reconciliation"
-            elif attached:
-                action = "reattach"
-                detail = "confirmed live owner may continue its existing intent"
-            else:
-                action = "resume"
-                detail = "no unresolved effects"
-            high_water = int(connection.execute(
-                "SELECT COALESCE(MAX(sequence),0) FROM effect_journal WHERE run_id=?",
-                (run_id,),
-            ).fetchone()[0])
-            return RecoveryDecision(run_id, action, attached + orphaned,
-                                    high_water, detail)
 
     # -- tamper evidence and mock replay (read-only) -------------------------
 
@@ -981,6 +993,45 @@ class SQLiteEffectJournal:
         with self._connect() as connection:
             connection.execute("BEGIN")
             return chain.verify(connection)
+
+    @staticmethod
+    def _integrity_projection(result: ChainVerification) -> dict[str, object]:
+        first = result.first_break
+        return {
+            "valid": bool(result.ok),
+            "first_broken_seq": None if first is None else first.chain_seq,
+            "inspected_head": int(result.head_seq),
+            "diagnostic_code": "ok" if result.ok else (first.reason if first is not None else "chain_invalid"),
+        }
+
+    def inspect_chain_integrity(self) -> dict[str, object]:
+        """Read-only bounded integrity projection using ``verify_chain`` (Wave-8 #11)."""
+        return self._integrity_projection(self.verify_chain())
+
+    def recover_verified(
+        self, run_id: str, *, live_workers: Mapping[str, int], max_records: int = 100
+    ) -> tuple[RecoveryDecision, dict[str, object]]:
+        """Verify the hash chain and recover inside ONE lock and ONE BEGIN IMMEDIATE transaction."""
+        if isinstance(max_records, bool) or not 1 <= max_records <= 10_000:
+            raise ValueError("max_records must be within 1..10000")
+        if not isinstance(live_workers, Mapping) or any(
+            not isinstance(worker, str) or not worker
+            or type(epoch) is not int or epoch < 1
+            for worker, epoch in live_workers.items()
+        ):
+            raise ValueError("live worker epochs must be an authenticated mapping")
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = chain.verify(connection)
+            integrity = self._integrity_projection(result)
+            if integrity["valid"] is not True:
+                raise EffectJournalError(
+                    f"effect journal integrity check failed: {integrity['diagnostic_code']}"
+                )
+            decision = self._recover_in_transaction(
+                connection, run_id, live_workers=live_workers, max_records=max_records,
+            )
+            return decision, integrity
 
     def chain_head(self) -> tuple[int, str]:
         """Return ``(chain_seq, row_hash)`` of the newest chain record."""

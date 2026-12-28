@@ -14,7 +14,13 @@ from sonder_runtime.application.agents.delegation_runtime import can_delegate
 from sonder_runtime.application.chat.tool_loop import _accepts_kwarg
 from sonder_runtime.domain.agents.delegation import DELEGATION_TOOLS
 from sonder_runtime.domain.agents.tool_help import match_catalog_tools, tool_help_text
-from sonder_runtime.domain.chat_tools import catalog_entry_to_ollama_tool, tool_backend_label
+from sonder_runtime.domain.chat_tools import (
+    catalog_entry_to_ollama_tool,
+    run_clock_now_tool,
+    run_final_tool,
+    run_generate_thinking_tool,
+    tool_backend_label,
+)
 from sonder_runtime.domain.cloud_access import LEGACY_ERROR_PREFIX, has_legacy_error_prefix
 
 
@@ -123,7 +129,7 @@ class ChatRunBackend:
     def resolve_catalog_tool(self, tool_name: str) -> dict[str, Any] | None:
         """Return a sanitized OpenAI/Ollama schema if ``tool_name`` is permitted in the catalog."""
         name = str(tool_name or "").strip().lstrip("/")
-        if not name or name in {"tool_search", "tool_help"}:
+        if not name or name in {"tool_search", "tool_help", "docs"}:
             return None
         catalog = _filtered_catalog(
             self._catalog_provider(), self._blocked_tools, self._permission_policy,
@@ -168,6 +174,44 @@ class ChatRunBackend:
         started = time.monotonic()
         backend = self.backend_for(tool_name)
         name = str(tool_name or "").strip().lstrip("/")
+        if name == "generate_thinking":
+            return ToolExecutionResult(
+                ok=True,
+                output=run_generate_thinking_tool(args),
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        if name == "final":
+            final_ok, final_output = run_final_tool(args)
+            return ToolExecutionResult(
+                ok=final_ok,
+                output=final_output,
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                reason="" if final_ok else final_output[:200],
+            )
+        if name == "clock_now":
+            return ToolExecutionResult(
+                ok=True,
+                output=run_clock_now_tool(args),
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        if name == "docs":
+            query = str(args.get("query") or args.get("q") or "").strip()
+            raw_limit = args.get("limit")
+            try:
+                limit = int(raw_limit) if raw_limit is not None and type(raw_limit) is not bool else 6
+            except (TypeError, ValueError, OverflowError):
+                limit = 6
+            limit = max(1, min(limit, 12))
+            ok, text, _matched = self.search_catalog_tools(query=query, limit=limit)
+            return ToolExecutionResult(
+                ok=ok,
+                output=text,
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
         if name in {"tool_search", "tool_help"}:
             query = str(args.get("query") or args.get("q") or "").strip()
             target_name = str(args.get("name") or "").strip()
@@ -441,11 +485,90 @@ def maybe_answer_chat_tools(
     return True, str(outcome.content)
 
 
+def wrap_chat_tools_generate(
+    fallback_gen: Callable[..., str],
+    *,
+    chat_request: Callable[..., tuple[dict[str, Any], Any]],
+    model: str,
+    cloud: bool,
+    temperature: float | None,
+    num_predict: int,
+    num_ctx: int | None,
+    keep_alive: Any,
+    local_options_fn: Callable[..., Mapping[str, Any]],
+    system: str,
+    top_k: int | None = None,
+) -> Callable[..., str]:
+    """Wrap ``fallback_gen`` so active ``ChatToolTurn`` runs inside ``orchestrator`` learning."""
+
+    def _gen(aug_prompt: str, hist: list[dict[str, Any]] | None = None) -> str:
+        handled, tool_reply = maybe_answer_chat_tools(
+            chat_request=chat_request,
+            model=model,
+            cloud=cloud,
+            temperature=temperature,
+            num_predict=num_predict,
+            num_ctx=num_ctx,
+            keep_alive=keep_alive,
+            local_options_fn=local_options_fn,
+            system=system,
+            prompt=aug_prompt,
+            history=hist,
+            top_k=top_k,
+        )
+        if handled:
+            _gen.__dict__["last_response_meta"] = None
+            for attr in ("last_tokens_in", "last_tokens_out", "last_token_source"):
+                _gen.__dict__[attr] = None
+            return str(tool_reply or "")
+        out = fallback_gen(aug_prompt, hist) if hist else fallback_gen(aug_prompt)
+        _gen.__dict__["last_response_meta"] = getattr(fallback_gen, "last_response_meta", None)
+        for attr in ("last_tokens_in", "last_tokens_out", "last_token_source"):
+            _gen.__dict__[attr] = getattr(fallback_gen, attr, None)
+        return out
+
+    return _gen
+
+
+def retrieve_recalls_compat(
+    recall_service: Any,
+    conn: Any,
+    prompt: str,
+    *,
+    qv: Any,
+    exclude_session: Any,
+    project: Any,
+    embedding_model: Any,
+    embedding_revision: Any,
+    summary_fn: Callable[[Any], Any],
+) -> tuple[list[Any], Any]:
+    """Retrieve recalls via ``retrieve_page`` or fallback ``retrieve`` on test doubles."""
+    retrieve_page_fn = getattr(recall_service, "retrieve_page", None)
+    if callable(retrieve_page_fn):
+        page = retrieve_page_fn(
+            conn,
+            prompt,
+            qv=qv,
+            exclude_session=exclude_session,
+            project=project,
+            embedding_model=embedding_model,
+            embedding_revision=embedding_revision,
+        )
+        return list(page.results), summary_fn(page)
+    retrieve_fn = getattr(recall_service, "retrieve", None)
+    if callable(retrieve_fn):
+        rows = retrieve_fn(conn, prompt, qv=qv, exclude_session=exclude_session, project=project)
+        return list(rows or ()), None
+    return [], None
+
+
 __all__ = [
     "ChatRunBackend",
     "ToolExecutionResult",
     "format_agent_gate_refusal",
     "maybe_answer_chat_tools",
     "resolve_agent_project_scope",
+    "retrieve_recalls_compat",
     "run_chat_tool_turn",
+    "wrap_chat_tools_generate",
 ]

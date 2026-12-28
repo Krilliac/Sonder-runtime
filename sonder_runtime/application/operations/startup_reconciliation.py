@@ -76,6 +76,7 @@ class StartupObservation:
     process_id: int | None = None
     process_group_id: int | None = None
     process_identity: str | None = None
+    revision: int | None = None
 
     def __post_init__(self) -> None:
         if not self.record_id.strip() or not self.status.strip():
@@ -89,6 +90,8 @@ class StartupObservation:
             or not self.process_identity.strip()
         ):
             raise ValueError("process_identity must be non-empty when provided")
+        if self.revision is not None and (type(self.revision) is not int or self.revision < 0):
+            raise ValueError("revision must be a non-negative integer when provided")
 
 
 @dataclass(frozen=True, slots=True)

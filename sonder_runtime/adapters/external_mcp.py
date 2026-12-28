@@ -290,6 +290,7 @@ class ExternalMcpBridge:
         self._enabled_capabilities = enabled_capabilities
         self._discovered_traits: dict[tuple[str, str], ToolTraits] = {}
         self._discovered_advisory: dict[tuple[str, str], ToolTraits] = {}
+        self._discovered_servers: set[str] = set()
         self._traits_lock = threading.Lock()
         self._invoke_gate = _AsyncCallGate()
         logger.debug(
@@ -299,6 +300,26 @@ class ExternalMcpBridge:
         logger.info(
             f"external MCP bridge initialized with {len(self._servers)} server(s), "
             f"capabilities={sorted(self._enabled_capabilities)}"
+        )
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        transport: ExternalMcpTransport | None = None,
+        events: EventSink | None = None,
+        secret_resolver: SecretResolver | None = None,
+        enabled_capabilities: frozenset[str] = frozenset({"read"}),
+    ) -> ExternalMcpBridge:
+        """Construct a bridge from a host config mapping via ``policies_from_mapping``."""
+        policies = policies_from_mapping(raw)
+        return cls(
+            policies,
+            transport=transport if transport is not None else _NoopDiscoveryTransport(),
+            events=events if events is not None else _NullEventSink(),
+            secret_resolver=secret_resolver if secret_resolver is not None else (lambda _name: None),
+            enabled_capabilities=enabled_capabilities,
         )
 
     def safe_manifest(self) -> dict[str, Any]:
@@ -387,7 +408,82 @@ class ExternalMcpBridge:
         with self._traits_lock:
             self._discovered_advisory.update(staged_advisory)
             self._discovered_traits.update(staged_traits)
+            self._discovered_servers.add(server_name)
         return count
+
+    def tool_annotation_summary(self, server_name: str) -> dict[str, ToolTraits]:
+        """Return resolved advisory annotation ``ToolTraits`` for allowlisted tools on a server."""
+        server = self._servers.get(server_name)
+        if server is None:
+            return {}
+        resolved: dict[str, ToolTraits] = {}
+        for tool in server.tools:
+            advisory = self.tool_annotation_traits(server_name, tool.name)
+            if advisory is not None:
+                resolved[tool.name] = advisory
+        return resolved
+
+    def on_tools_list_discovered(
+        self,
+        server_name: str,
+        response: Any,
+        *,
+        context: OperationContext | None = None,
+    ) -> int:
+        """Complete ``tools/list`` discovery via ``ingest_tool_list`` with content-free telemetry.
+
+        Rejects malformed discovery atomically (never updates traits on error)
+        and emits only bounded counts via the ``EventSink`` protocol — NEVER raw
+        untrusted remote descriptions.
+        """
+        accepted = self.ingest_tool_list(server_name, response)
+        annotated_count = len(self.tool_annotation_summary(server_name))
+        try:
+            self._events.emit(
+                "external_mcp.tools_discovered",
+                summary=f"external MCP tools discovered ({accepted})",
+                detail={
+                    "server": server_name[:64],
+                    "accepted_count": accepted,
+                    "annotated_count": annotated_count,
+                    "metadata_available": accepted > 0,
+                },
+                correlation_id=context.correlation_id if context is not None else None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return accepted
+
+    async def discover_server_tools(
+        self,
+        server_name: str,
+        *,
+        context: OperationContext,
+    ) -> int:
+        """Run configured external-MCP ``tools/list`` discovery through ``ingest_tool_list``."""
+        server = self._servers.get(server_name)
+        if server is None:
+            raise ExternalMcpError("SERVER_NOT_ALLOWED", "external MCP server is not allowed")
+        list_fn = getattr(self._transport, "list_tools", None)
+        if not callable(list_fn):
+            raise ExternalMcpError(
+                "DISCOVERY_UNAVAILABLE", "external MCP transport does not expose tools/list"
+            )
+        response = await list_fn(server.name, context=context)
+        return self.on_tools_list_discovered(server.name, response, context=context)
+
+    async def refresh_discovery(
+        self,
+        server_name: str | None = None,
+        *,
+        context: OperationContext,
+    ) -> dict[str, int]:
+        """Refresh ``tools/list`` discovery for one or all configured servers via ``ingest_tool_list``."""
+        targets = (server_name,) if server_name is not None else tuple(sorted(self._servers))
+        counts: dict[str, int] = {}
+        for name in targets:
+            counts[name] = await self.discover_server_tools(name, context=context)
+        return counts
 
     async def call(
         self,
@@ -487,6 +583,13 @@ class ExternalMcpBridge:
                     raise ExternalMcpError(
                         "CREDENTIAL_UNAVAILABLE", "external MCP credential is unavailable"
                     )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExternalMcpError("TIMEOUT", "external MCP call timed out")
+            with self._traits_lock:
+                needs_discovery = server.name not in self._discovered_servers
+            if needs_discovery and callable(getattr(self._transport, "list_tools", None)):
+                await self.discover_server_tools(server.name, context=context)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ExternalMcpError("TIMEOUT", "external MCP call timed out")
@@ -1089,3 +1192,234 @@ def _json_size(value: Any, error_code: str) -> int:
     except Exception as exc:
         raise ExternalMcpError(error_code, "external MCP data must be finite JSON") from exc
     return len(encoded)
+
+
+_DISALLOWED_SUBPROCESS_KEYS = frozenset({"command", "args", "env", "cwd", "shell"})
+
+
+class _NoopDiscoveryTransport:
+    """Fail-closed transport used only for offline ``safe_manifest()`` discovery."""
+
+    async def invoke(self, request: McpCallRequest) -> Any:
+        del request
+        raise ExternalMcpError(
+            "DISCOVERY_ONLY", "external MCP discovery transport cannot invoke tools"
+        )
+
+
+class _NullEventSink:
+    """No-op event sink for read-only opt-in manifest discovery."""
+
+    def emit(
+        self,
+        event_code: str,
+        *,
+        summary: str,
+        detail: dict[Any, Any] | None = None,
+        severity: str = "INFO",
+        correlation_id: str | None = None,
+        operation_id: str | None = None,
+    ) -> None:
+        del event_code, summary, detail, severity, correlation_id, operation_id
+
+
+def _has_forbidden_subprocess_keys(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if str(key).strip().lower() in _DISALLOWED_SUBPROCESS_KEYS:
+                return True
+            if _has_forbidden_subprocess_keys(child):
+                return True
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            if _has_forbidden_subprocess_keys(child):
+                return True
+    return False
+
+
+def _parse_opt_in_server_policy(raw: Mapping[str, Any]) -> ExternalMcpServerPolicy | None:
+    """Parse one approved, enabled, non-subprocess external MCP policy."""
+    if raw.get("enabled", False) is not True or raw.get("approved", False) is not True:
+        return None
+    _reject_secret_keys(raw)
+    if _has_forbidden_subprocess_keys(raw):
+        raise ExternalMcpError(
+            "FORBIDDEN_CONFIG_KEY",
+            "external MCP config contains forbidden subprocess keys",
+        )
+    allow_remote = raw.get("allow_remote", False)
+    if type(allow_remote) is not bool:
+        raise ExternalMcpError("INVALID_CONFIG", "allow_remote must be a Boolean")
+    trust_annotations = raw.get("trust_annotations", False)
+    if type(trust_annotations) is not bool:
+        raise ExternalMcpError("INVALID_CONFIG", "trust_annotations must be a Boolean")
+    timeout_raw = raw.get("timeout_seconds", 15.0)
+    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
+        raise ExternalMcpError("INVALID_CONFIG", "timeout_seconds must be numeric")
+    max_bytes_raw = raw.get("max_result_bytes", 131_072)
+    if isinstance(max_bytes_raw, bool) or type(max_bytes_raw) is not int:
+        raise ExternalMcpError("INVALID_CONFIG", "max_result_bytes must be an integer")
+    raw_tools = raw.get("tools")
+    if not isinstance(raw_tools, (list, tuple)) or not raw_tools or len(raw_tools) > 64:
+        return None
+    tools: list[ExternalMcpToolPolicy] = []
+    for entry in raw_tools:
+        if isinstance(entry, str):
+            tools.append(ExternalMcpToolPolicy(name=entry, read_only=True, capabilities=("read",)))
+        elif isinstance(entry, Mapping):
+            _reject_secret_keys(entry)
+            if _has_forbidden_subprocess_keys(entry):
+                raise ExternalMcpError(
+                    "FORBIDDEN_CONFIG_KEY",
+                    "external MCP tool config contains forbidden subprocess keys",
+                )
+            read_only = entry.get("read_only", True)
+            if type(read_only) is not bool:
+                raise ExternalMcpError("INVALID_CONFIG", "read_only must be a Boolean")
+            raw_caps = entry.get("capabilities", ("read",) if read_only else ("read", "mutate"))
+            if not isinstance(raw_caps, (list, tuple)):
+                return None
+            caps = tuple(str(item) for item in raw_caps)
+            tools.append(
+                ExternalMcpToolPolicy(
+                    name=str(entry.get("name", "")),
+                    read_only=read_only,
+                    capabilities=caps,
+                )
+            )
+        else:
+            return None
+    return ExternalMcpServerPolicy(
+        name=str(raw.get("name", "")),
+        endpoint=str(raw.get("endpoint", "")),
+        tools=tuple(tools),
+        credential_env=str(raw["credential_env"]) if raw.get("credential_env") is not None else None,
+        allow_remote=allow_remote,
+        timeout_seconds=float(timeout_raw),
+        max_result_bytes=max_bytes_raw,
+        transport=str(raw.get("transport", "streamable_http")),
+        trust_annotations=trust_annotations,
+    )
+
+
+def load_opt_in_external_mcp_bridge(
+    raw_servers: Any,
+    *,
+    enabled: bool = False,
+    enabled_capabilities: frozenset[str] = frozenset({"read"}),
+    events: EventSink | None = None,
+    secret_resolver: SecretResolver | None = None,
+    transport: ExternalMcpTransport | None = None,
+    discovery_responses: Mapping[str, Any] | None = None,
+) -> tuple[ExternalMcpBridge | None, int]:
+    """Construct an ``ExternalMcpBridge`` only when explicitly opted in.
+
+    Returns ``(bridge_or_none, rejected_count)``. Unapproved, disabled,
+    subprocess-bearing, secret-bearing, overflow, or invalid server entries are
+    rejected without spawning processes or resolving secrets.
+    """
+    if enabled is not True:
+        return None, 0
+    if not isinstance(raw_servers, (list, tuple)):
+        return None, 0
+    policies: list[ExternalMcpServerPolicy] = []
+    rejected = max(0, len(raw_servers) - 64)
+    for entry in raw_servers[:64]:
+        if not isinstance(entry, Mapping):
+            rejected += 1
+            continue
+        try:
+            policy = _parse_opt_in_server_policy(entry)
+        except (ExternalMcpError, ValueError, TypeError):
+            rejected += 1
+            continue
+        if policy is None:
+            rejected += 1
+            continue
+        policies.append(policy)
+    if not policies:
+        return None, rejected
+    try:
+        bridge = ExternalMcpBridge(
+            tuple(policies),
+            transport=transport if transport is not None else _NoopDiscoveryTransport(),
+            events=events if events is not None else _NullEventSink(),
+            secret_resolver=secret_resolver if secret_resolver is not None else (lambda _name: None),
+            enabled_capabilities=enabled_capabilities,
+        )
+    except ValueError:
+        return None, rejected + len(policies)
+    if discovery_responses is not None:
+        for server_name, payload in discovery_responses.items():
+            if not isinstance(server_name, str):
+                rejected += 1
+                continue
+            try:
+                bridge.on_tools_list_discovered(server_name, payload)
+            except ExternalMcpError:
+                rejected += 1
+    # Also ingest any per-server cached tools/list payloads carried in raw_servers.
+    for entry in raw_servers[:64]:
+        if not isinstance(entry, Mapping):
+            continue
+        srv_name = entry.get("name")
+        if not isinstance(srv_name, str) or srv_name not in bridge._servers:
+            continue
+        cached = entry.get("tools_list")
+        if cached is None:
+            cached = entry.get("discovered_tools")
+        if cached is None:
+            continue
+        payload_obj: Any = cached if isinstance(cached, Mapping) else {"tools": cached}
+        try:
+            bridge.on_tools_list_discovered(srv_name, payload_obj)
+        except ExternalMcpError:
+            rejected += 1
+    return bridge, rejected
+
+
+def inspect_external_mcp_manifests(
+    raw_servers: Any = None,
+    *,
+    opt_in: bool = False,
+    enabled_capabilities: frozenset[str] = frozenset({"read"}),
+    discovery_responses: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return scrubbed ``safe_manifest()`` metadata for opt-in external MCP discovery."""
+    if opt_in is not True:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "enabled_capabilities": [],
+            "servers": [],
+            "rejected_count": 0,
+        }
+    bridge, rejected = load_opt_in_external_mcp_bridge(
+        raw_servers,
+        enabled=True,
+        enabled_capabilities=enabled_capabilities,
+        discovery_responses=discovery_responses,
+    )
+    if bridge is None:
+        return {
+            "enabled": True,
+            "status": "warn" if rejected else "empty",
+            "enabled_capabilities": sorted(enabled_capabilities),
+            "servers": [],
+            "rejected_count": rejected,
+        }
+    manifest = bridge.safe_manifest()
+    servers_out = list(manifest["servers"])
+    annotated_total = sum(
+        len(bridge.tool_annotation_summary(str(srv["name"])))
+        for srv in servers_out
+        if isinstance(srv, Mapping) and isinstance(srv.get("name"), str)
+    )
+    return {
+        "enabled": True,
+        "status": "warn" if rejected else "ok",
+        "enabled_capabilities": list(manifest["enabled_capabilities"]),
+        "servers": servers_out,
+        "annotated_count": annotated_total,
+        "rejected_count": rejected,
+    }

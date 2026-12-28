@@ -282,6 +282,20 @@ class BuildFixGrantRegistry(BuildFixGrantBook):
             platform=text("platform"), world=text("world"), network=text("network"))
         return decision.allowed
 
+    def child_build_coverage_diagnostic(
+        self,
+        token: str,
+        principal_id: str,
+        build_plan: Any,
+    ) -> dict[str, object]:
+        """Return a content-free preflight coverage verdict for one child build plan."""
+        covered = self.covers_child_build(token, principal_id, build_plan)
+        return {
+            "covered": covered,
+            "has_token": bool(grant_token_from(token) or token),
+            "template_id": str(getattr(build_plan, "template_id", "") or "")[:64],
+        }
+
     def _host_checks(self, spec: BuildFixGrantSpec, tool: str, arguments: Mapping[str, Any]) -> int:
         """What only the host can check: links, file kind, build dir, per-write lines.
 
@@ -424,6 +438,18 @@ def _default_mode() -> str:
     from ..adapters.security.permission_policy import permission_policy
 
     return str(permission_policy.current_mode())
+
+
+def check_child_build_plan_coverage(
+    grants: BuildFixGrantRegistry | None,
+    token: str,
+    principal_id: str,
+    build_plan: Any,
+) -> bool:
+    """Check whether ``build_plan`` is authorized by ``grants`` via ``covers_child_build``."""
+    if grants is None or not token or not principal_id or build_plan is None:
+        return False
+    return bool(grants.covers_child_build(token, principal_id, build_plan))
 
 
 def build_permission_resolvers(services, *, grants: BuildFixGrantRegistry | None = None,
@@ -618,6 +644,19 @@ def compose_build_tools(*, config, inventory, digest, process_job_provider: Call
     state_dir = str(Path(run_root).parent)
     profiles = load_build_profiles(settings.profiles_file)
     environment = ScrubbedEnvironmentProvider(passthrough=settings.env_passthrough)
+    import os as _os
+
+    if _os.name == "nt":
+        from ..adapters.build.environment import VcvarsCapture
+
+        environment.use_vcvars(
+            VcvarsCapture(
+                state_dir,
+                lookup=inventory,
+                base_environment=environment.base,
+                system_root=lambda: _os.environ.get("SystemRoot", ""),
+            )
+        )
     network = network_wrapper(mode=settings.network, lookup=inventory)
     reader = GuardedBuildTreeReader(user_presets=settings.user_presets)
     planner = ProjectBuildPlanner(
@@ -925,6 +964,7 @@ __all__ = [
     "BUILD_TYPED_TOOLS", "BuildFixGrantRegistry", "GRANT_POLICY_PREFIX", "build_brief_line",
     "bind_build_brief_principal", "build_brief_principal", "build_brief_turn",
     "build_permission_resolvers", "build_tool_executor",
+    "check_child_build_plan_coverage",
     "clangd_navigator_factory", "compose_build_tools", "install_build_brief",
     "load_build_profiles", "register_build_http_routes",
     "require_declared_build_brief_principal", "uninstall_build_brief",

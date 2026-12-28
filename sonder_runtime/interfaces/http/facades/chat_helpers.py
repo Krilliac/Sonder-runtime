@@ -16,7 +16,7 @@ import math
 import os
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -37,7 +37,7 @@ from sonder_runtime.application.session.provider_attempts import (
 )
 from ..work_runs import WorkCapacityExhausted, current_run_id as current_work_run_id
 from .config_wiring import HTTPRequestError, LiveSessionCaptureFailure, TurnResult
-from .model_catalog import annotate_model_rows
+from .model_catalog import SONDER_INFERENCE, annotate_model_rows
 
 STRUCTURED_SCHEMA_KEYS = frozenset({
     "type", "enum", "const", "required", "properties",
@@ -473,7 +473,12 @@ def openai_model_rows(serve_mod: Any, *, gateway: Any) -> list[dict[str, Any]]:
         ):
             continue
         add(tier_name, "cloud" if cloud else "local")
+    catalog_records: dict[str, Mapping[str, Any]] = {}
     for name, record in records:
+        if isinstance(record, Mapping):
+            rec_key = str(name or "").strip().casefold()
+            if rec_key and rec_key not in catalog_records:
+                catalog_records[rec_key] = record
         if runtime._fanout_nonchat_reason(record):
             if image_gen.is_image_generation_model_name(name):
                 add(name, "local")
@@ -489,12 +494,20 @@ def openai_model_rows(serve_mod: Any, *, gateway: Any) -> list[dict[str, Any]]:
     env_img_model = os.environ.get("SONDER_IMAGE_MODEL", "").strip()
     if env_img_model:
         add(env_img_model, "local")
+    configured_backend = os.environ.get("SONDER_MODEL_BACKEND", "").strip().lower()
+    default_model_provider = (
+        SONDER_INFERENCE
+        if configured_backend in ("sonder-inference", "sonder_inference")
+        else None
+    )
     return annotate_model_rows(
         rows,
         {"sonder", *runtime.available_tiers()},
         serve_target=runtime._serve_target,
         bridge_provider=runtime._bridge_provider_for_tier,
         gateway=gateway,
+        catalog_records=catalog_records,
+        default_model_provider=default_model_provider,
     )
 
 

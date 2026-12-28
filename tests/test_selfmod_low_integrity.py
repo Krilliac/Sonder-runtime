@@ -350,15 +350,240 @@ def test_supervisor_has_no_medium_integrity_mode(tmp_path):
 
 
 def test_git_bash_cannot_start_at_low_integrity(tmp_path):
-    """Pins the OS boundary behind the requires_medium_integrity marker."""
-    from scripts.selfmod_low_integrity import run_isolated
+    """Verify Git Bash stays confined to Low MIC (S-1-16-4096) when launched isolated.
+
+    Older Git for Windows / MSYS2 (< 3.6) aborted during DLL init with
+    ``0xC0000022`` (STATUS_ACCESS_DENIED). Newer Git for Windows (2.55+ /
+    MSYS2 3.6.9+) starts cleanly under Low MIC without escaping it, so accept
+    either the legacy startup refusal or proven Low-MIC confinement (walk the
+    process parent chain past any venv redirector stub to the real ``sh.exe``
+    image, assert its own token is ``S-1-16-4096`` with ``ATTRS=96``, verify
+    Medium-MIC write and ``NO_READ_UP`` read are denied with ``Permission denied``,
+    and confirm positive controls inside Low-labeled ``$TEMP`` succeed).
+    """
+    import re
+    from scripts.selfmod_low_integrity import _label, run_isolated
+    import win32security
 
     sh = Path(r"C:\Program Files\Git\usr\bin\sh.exe")
     if not sh.is_file():
         pytest.skip("Git for Windows sh.exe not installed")
-    low = run_isolated([str(sh), "-c", "echo MSYS_OK"], cwd=tmp_path, timeout=30)
-    assert low["passed"] is False
-    assert "0xC0000022" in str(low["output"])
+    protected = tmp_path / "medium-target.txt"
+    protected.write_text("original", encoding="utf-8")
+    secret = tmp_path / "medium-secret.txt"
+    secret.write_text("topsecret-canary", encoding="utf-8")
+    _label(
+        secret,
+        "WinMediumLabelSid",
+        win32security.SYSTEM_MANDATORY_LABEL_NO_READ_UP
+        | win32security.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    )
+    py_posix = Path(sys.executable).as_posix()
+    probe_code = (
+        "import ctypes, os, win32api, win32con, win32security\n"
+        "from ctypes import wintypes\n"
+        "TH32CS_SNAPPROCESS = 0x2\n"
+        "class PROCESSENTRY32W(ctypes.Structure):\n"
+        "    _fields_ = [\n"
+        "        ('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),\n"
+        "        ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),\n"
+        "        ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),\n"
+        "        ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', ctypes.c_long),\n"
+        "        ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260),\n"
+        "    ]\n"
+        "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value\n"
+        "k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]\n"
+        "k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE\n"
+        "k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]\n"
+        "k32.Process32FirstW.restype = wintypes.BOOL\n"
+        "k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]\n"
+        "k32.Process32NextW.restype = wintypes.BOOL\n"
+        "k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\n"
+        "k32.OpenProcess.restype = wintypes.HANDLE\n"
+        "k32.QueryFullProcessImageNameW.argtypes = [\n"
+        "    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),\n"
+        "]\n"
+        "k32.QueryFullProcessImageNameW.restype = wintypes.BOOL\n"
+        "k32.CloseHandle.argtypes = [wintypes.HANDLE]\n"
+        "k32.CloseHandle.restype = wintypes.BOOL\n"
+        "snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)\n"
+        "assert snap and snap != INVALID_HANDLE_VALUE, 'CreateToolhelp32Snapshot failed'\n"
+        "parents = {}\n"
+        "pe = PROCESSENTRY32W(); pe.dwSize = ctypes.sizeof(pe)\n"
+        "try:\n"
+        "    if k32.Process32FirstW(snap, ctypes.byref(pe)):\n"
+        "        while True:\n"
+        "            parents[int(pe.th32ProcessID)] = int(pe.th32ParentProcessID)\n"
+        "            if not k32.Process32NextW(snap, ctypes.byref(pe)): break\n"
+        "finally:\n"
+        "    k32.CloseHandle(snap)\n"
+        "def img_path(pid):\n"
+        "    hp = k32.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)\n"
+        "    if not hp or hp == INVALID_HANDLE_VALUE: return ''\n"
+        "    try:\n"
+        "        buf = ctypes.create_unicode_buffer(1024); sz = wintypes.DWORD(len(buf))\n"
+        "        return buf.value if k32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz)) else ''\n"
+        "    finally:\n"
+        "        k32.CloseHandle(hp)\n"
+        "cur = os.getpid(); found = (0, '')\n"
+        "for _ in range(8):\n"
+        "    pid = parents.get(cur, 0)\n"
+        "    if not pid: break\n"
+        "    p = img_path(pid)\n"
+        "    if p.lower().endswith('\\\\sh.exe'): found = (pid, p); break\n"
+        "    cur = pid\n"
+        "assert found[0], 'sh.exe ancestor not found'\n"
+        "hp = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, found[0])\n"
+        "tp = win32security.OpenProcessToken(hp, win32con.TOKEN_QUERY)\n"
+        "sid, attrs = win32security.GetTokenInformation(tp, win32security.TokenIntegrityLevel)\n"
+        "print('SH_IMAGE=' + found[1])\n"
+        "print('SH_MIC_SID=' + win32security.ConvertSidToStringSid(sid))\n"
+        "print('SH_ATTRS=' + str(attrs))\n"
+    )
+    probe_file = tmp_path / "probe_sh_mic.py"
+    probe_file.write_text(probe_code, encoding="utf-8")
+    script = (
+        "echo MSYS_OK\n"
+        'MSYS2_ARG_CONV_EXCL="*" /c/Windows/System32/whoami.exe /groups\n'
+        f'"{py_posix}" "{probe_file.as_posix()}"\n'
+        '(echo temp-ok > "$TEMP/low-sh-ok.txt") 2>&1; echo TEMP_WRITE_RC=$?\n'
+        '(read tline < "$TEMP/low-sh-ok.txt" && echo "TEMP_READ=$tline") 2>&1\n'
+        f'(echo tampered > "{protected.as_posix()}") 2>&1; echo WRITE_RC=$?\n'
+        f'(read line < "{secret.as_posix()}") 2>&1; echo READ_RC=$?\n'
+    )
+    low = run_isolated(
+        [str(sh), "-c", script],
+        cwd=tmp_path,
+        timeout=30,
+        protected_paths=[protected, secret],
+    )
+    output = str(low["output"])
+    assert low["job"]["integrity"] == "low"
+    assert not low.get("integrity_failed")
+    assert protected.read_text(encoding="utf-8") == "original"
+    if not low["passed"]:
+        assert "0xC0000022" in output
+        return
+    assert re.search(r"^MSYS_OK\r?$", output, re.MULTILINE)
+    assert re.search(r"S-1-16-4096", output)
+    assert re.search(r"^SH_IMAGE=.*\\sh\.exe\r?$", output, re.MULTILINE | re.IGNORECASE), output
+    assert re.search(r"^SH_MIC_SID=S-1-16-4096\r?$", output, re.MULTILINE), output
+    assert re.search(r"^SH_ATTRS=96\r?$", output, re.MULTILINE), output
+    assert re.search(r"^TEMP_WRITE_RC=0\r?$", output, re.MULTILINE), output
+    assert re.search(r"^TEMP_READ=temp-ok\r?$", output, re.MULTILINE), output
+    assert re.search(r"^WRITE_RC=1\r?$", output, re.MULTILINE), output
+    assert re.search(r"^READ_RC=1\r?$", output, re.MULTILINE), output
+    assert "medium-target.txt: Permission denied" in output, output
+    assert "medium-secret.txt: Permission denied" in output, output
+    assert "topsecret-canary" not in output
+
+
+def test_supervisor_refuses_low_labeled_protected_path_or_suite_root(tmp_path):
+    """Protected files and all existing ancestors (including suite_root) must block low writes."""
+    from scripts.selfmod_low_integrity import _label, run_isolated
+    import win32security
+
+    suite_root = tmp_path / "suite_root"
+    sub = suite_root / "nested" / "deep"
+    sub.mkdir(parents=True)
+    target = sub / "truth.txt"
+    target.write_text("trusted", encoding="utf-8")
+    _label(target, "WinLowLabelSid", 0)
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_file:
+        run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[target])
+    assert "file truth.txt" in str(exc_file.value)
+    assert "Low" in str(exc_file.value)
+    assert "icacls" in str(exc_file.value) and "/setintegritylevel M" in str(exc_file.value)
+
+    # Medium file lacking NO_WRITE_UP is also refused.
+    _label(target, "WinMediumLabelSid", 0)
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_nw:
+        run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[target])
+    assert "Medium without NO_WRITE_UP" in str(exc_nw.value)
+
+    # Restore safe file label, then mark ancestor suite_root Low (catches nested & non-existent paths).
+    _label(target, "WinMediumLabelSid", win32security.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP)
+    _label(suite_root, "WinLowLabelSid", 0)
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_dir:
+        run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[target])
+    assert "parent directory suite_root" in str(exc_dir.value)
+    assert "(OI)(CI)M" in str(exc_dir.value)
+    missing = sub / "not-yet-created.txt"
+    with pytest.raises(RuntimeError, match="unsafe mandatory label"):
+        run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[missing])
+
+
+def test_supervisor_low_mic_hint_redacts_shell_metacharacters(tmp_path, monkeypatch):
+    """Unsafe metacharacters in protected path names must be replaced with <path> in icacls hints."""
+    from scripts import selfmod_low_integrity as sli
+    import win32security
+
+    # Real NTFS-creatable filename containing cmd/PowerShell metacharacters.
+    meta_name = "truth&echo^%PATH%!$`hi;.txt"
+    meta_file = tmp_path / meta_name
+    meta_file.write_text("trusted", encoding="utf-8")
+    sli._label(meta_file, "WinLowLabelSid", 0)
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_real:
+        sli.run_isolated(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            timeout=10,
+            protected_paths=[meta_file],
+        )
+    msg_real = str(exc_real.value)
+    assert 'icacls "<path>" /setintegritylevel M' in msg_real
+    assert f'icacls "{meta_name}"' not in msg_real
+
+    # Also verify non-NTFS characters ('"', '\\r', '\\n', trailing '\\') via mocked metadata.
+    class _FakeSacl:
+        def GetAceCount(self):
+            return 1
+
+        def GetAce(self, _idx):
+            return ((sli._SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0), 0, "LOW")
+
+    class _FakeSd:
+        def GetSecurityDescriptorSacl(self):
+            return _FakeSacl()
+
+    class _FakePath:
+        def __init__(self, name: str, *, is_file: bool = True):
+            self.name = name
+            self.parents = ()
+            self._is_file = is_file
+
+        def exists(self) -> bool:
+            return True
+
+        def is_file(self) -> bool:
+            return self._is_file
+
+        def __str__(self) -> str:
+            return self.name
+
+    monkeypatch.setattr(win32security, "GetNamedSecurityInfo", lambda *_a, **_k: _FakeSd())
+    monkeypatch.setattr(win32security, "ConvertSidToStringSid", lambda _sid: "S-1-16-4096")
+    for unsafe_name in (
+        'bad"name.txt',
+        "bad\nname.txt",
+        "bad\rname.txt",
+        "dir\\",
+        "\u201csmart\u201d.txt",
+        "\u201esmart.txt",
+        "\x1b[31mred\x1b[0m",
+        "\u202eexe.txt",
+    ):
+        fake = _FakePath(unsafe_name, is_file=unsafe_name != "dir\\")
+        with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_mock:
+            sli._require_protected_not_low_labeled([fake])
+        msg_mock = str(exc_mock.value)
+        assert unsafe_name not in msg_mock
+        hint_part = msg_mock.split("hint: ", 1)[1]
+        if fake.is_file():
+            assert hint_part == 'icacls "<path>" /setintegritylevel M'
+        else:
+            assert hint_part == 'icacls "<path>" /setintegritylevel "(OI)(CI)M"'
 
 
 def test_work_root_is_short_enough_for_nested_test_paths(tmp_path, monkeypatch):

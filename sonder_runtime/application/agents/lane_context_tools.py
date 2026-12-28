@@ -60,7 +60,11 @@ from ..compaction.model_summary import (
     summary_range_of,
 )
 from ..compaction.session_service import _json_value
-from ..ports.compaction import CompactionRequest, CompactionSummary, CompactionValidationError
+from ..ports.compaction import (
+    CompactionRequest,
+    CompactionSummary,
+    CompactionValidationError,
+)
 from ..ports.session_repository import SessionEvent
 from .history_text import history_json, single_line
 
@@ -167,6 +171,7 @@ def context_tool_schemas() -> tuple[dict[str, Any], ...]:
                     "start_sequence": {"type": "integer", "minimum": 1},
                     "end_sequence": {"type": "integer", "minimum": 1},
                     "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS},
+                    "critical_compaction_event_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RECALL_LIMIT},
                 },
             },
@@ -590,6 +595,153 @@ def _bounded(
     return kept, omitted
 
 
+def prepare_archived_context(
+    compaction: SessionCompactionService,
+    session_id: str,
+    *,
+    start_sequence: int = 1,
+    end_sequence: int,
+    budget_bytes: int,
+) -> dict[str, object]:
+    """Opt-in bounded session context archival bound to an explicit sequence end (Wave-7 #3)."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ContextToolError("session_id is required")
+    if isinstance(start_sequence, bool) or not isinstance(start_sequence, int) or start_sequence < 1:
+        raise ContextToolError("start_sequence must be a positive integer")
+    if isinstance(end_sequence, bool) or not isinstance(end_sequence, int) or end_sequence < start_sequence:
+        raise ContextToolError("end_sequence must be an integer >= start_sequence")
+    if isinstance(budget_bytes, bool) or not isinstance(budget_bytes, int) or budget_bytes < 1:
+        raise ContextToolError("budget_bytes must be a positive integer")
+    archived = compaction.archive_context(
+        session_id,
+        start_sequence=start_sequence,
+        end_sequence=end_sequence,
+        budget_bytes=budget_bytes,
+    )
+    retained_events = tuple(getattr(archived, "retained_events", ()))
+    refs = tuple(getattr(archived, "references", ()))
+    placeholders = tuple(getattr(archived, "placeholders", ()))
+    return {
+        "session_id": session_id,
+        "start_sequence": start_sequence,
+        "end_sequence": end_sequence,
+        "budget_bytes": budget_bytes,
+        "used_bytes": int(getattr(archived, "used_bytes", 0)),
+        "overflow": bool(getattr(archived, "overflow", False)),
+        "retained_count": len(retained_events),
+        "reference_count": len(refs),
+        "placeholder_count": len(placeholders),
+        "retained_events": retained_events,
+        "references": refs,
+        "placeholders": placeholders,
+    }
+
+
+def _json_safe_text(value: object, *, limit: int = 256) -> str:
+    return str(value)[:limit]
+
+
+def project_archived_context_json_safe(archived: Mapping[str, object]) -> dict[str, object]:
+    """Project an ``ArchivedContext`` result into strict-JSON-safe redacted dicts (Seam 10).
+
+    Emits content-free placeholders and reference metadata only; never includes
+    raw event payload bodies or non-JSON DTO objects.
+    """
+    from ...domain.security.redaction import redact_text
+
+    def _safe_int(val: object, default: int = 0) -> int:
+        return val if type(val) is int and val >= 0 else default
+
+    def _safe_str(val: object, limit: int = 256) -> str:
+        return _json_safe_text(redact_text(str(val)), limit=limit)
+
+    events_out: list[dict[str, object]] = []
+    raw_events = archived.get("retained_events", ())
+    if isinstance(raw_events, (list, tuple)):
+        for ev in raw_events[:256]:
+            if isinstance(ev, Mapping):
+                ev_id = ev.get("event_id", "")
+                ev_seq = ev.get("sequence", 0)
+                ev_type = ev.get("event_type", "")
+                ev_digest = ev.get("payload_sha256", "")
+            else:
+                ev_id = getattr(ev, "event_id", "")
+                ev_seq = getattr(ev, "sequence", 0)
+                ev_type = getattr(ev, "event_type", "")
+                ev_digest = getattr(ev, "payload_sha256", "")
+            entry: dict[str, object] = {
+                "event_id": _safe_str(ev_id, 128),
+                "sequence": _safe_int(ev_seq),
+                "event_type": _safe_str(ev_type, 128),
+            }
+            if isinstance(ev_digest, str) and ev_digest:
+                entry["payload_sha256"] = _safe_str(ev_digest, 64)
+            events_out.append(entry)
+
+    refs_out: list[dict[str, object]] = []
+    raw_refs = archived.get("references", ())
+    if isinstance(raw_refs, (list, tuple)):
+        for ref in raw_refs[:64]:
+            if isinstance(ref, Mapping):
+                ref_id = ref.get("archive_id", ref.get("reference_id", ref.get("id", "")))
+                start_s = ref.get("start_sequence", 0)
+                end_s = ref.get("end_sequence", 0)
+                sha = ref.get("sha256", ref.get("digest", ref.get("payload_sha256", "")))
+                byte_len = ref.get("byte_length", ref.get("bytes", 0))
+            else:
+                ref_id = getattr(ref, "archive_id", getattr(ref, "reference_id", getattr(ref, "id", "")))
+                start_s = getattr(ref, "start_sequence", 0)
+                end_s = getattr(ref, "end_sequence", 0)
+                sha = getattr(ref, "sha256", getattr(ref, "digest", getattr(ref, "payload_sha256", "")))
+                byte_len = getattr(ref, "byte_length", getattr(ref, "bytes", 0))
+            refs_out.append({
+                "archive_id": _safe_str(ref_id, 128),
+                "start_sequence": _safe_int(start_s),
+                "end_sequence": _safe_int(end_s),
+                "digest": _safe_str(sha, 64),
+                "bytes": _safe_int(byte_len),
+            })
+
+    placeholders_out: list[dict[str, object]] = []
+    raw_placeholders = archived.get("placeholders", ())
+    if isinstance(raw_placeholders, (list, tuple)):
+        for ph in raw_placeholders[:64]:
+            if isinstance(ph, Mapping):
+                ph_id = ph.get("archive_id", ph.get("reference_id", ph.get("id", "")))
+                start_s = ph.get("start_sequence", 0)
+                end_s = ph.get("end_sequence", 0)
+                ev_count = ph.get("event_count", 0)
+                kind = ph.get("kind", "archived_context_placeholder")
+            else:
+                ph_id = getattr(ph, "archive_id", getattr(ph, "reference_id", getattr(ph, "id", "")))
+                start_s = getattr(ph, "start_sequence", 0)
+                end_s = getattr(ph, "end_sequence", 0)
+                ev_count = getattr(ph, "event_count", 0)
+                kind = getattr(ph, "kind", "archived_context_placeholder")
+            placeholders_out.append({
+                "kind": _safe_str(kind, 64),
+                "archive_id": _safe_str(ph_id, 128),
+                "start_sequence": _safe_int(start_s),
+                "end_sequence": _safe_int(end_s),
+                "event_count": _safe_int(ev_count),
+            })
+
+    return {
+        "session_id": _safe_str(archived.get("session_id", ""), 128),
+        "start_sequence": _safe_int(archived.get("start_sequence", 1), 1),
+        "end_sequence": _safe_int(archived.get("end_sequence", 1), 1),
+        "budget_bytes": _safe_int(archived.get("budget_bytes", 0)),
+        "used_bytes": _safe_int(archived.get("used_bytes", 0)),
+        "overflow": bool(archived.get("overflow", False)),
+        "retained_count": len(events_out),
+        "reference_count": len(refs_out),
+        "placeholder_count": len(placeholders_out),
+        "retained_events": events_out,
+        "references": refs_out,
+        "placeholders": placeholders_out,
+    }
+
+
 def recall(
     compaction: SessionCompactionService,
     session_id: str,
@@ -597,15 +749,27 @@ def recall(
     arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Run ``context_recall``; returns the bounded result or raises ContextToolError."""
-    _check_keys(arguments, frozenset({"start_sequence", "end_sequence", "query", "limit"}))
+    _check_keys(
+        arguments,
+        frozenset({
+            "start_sequence",
+            "end_sequence",
+            "query",
+            "critical_compaction_event_id",
+            "limit",
+        }),
+    )
     boundary = in_flight_boundary(events)
     limit = arguments.get("limit", DEFAULT_RECALL_LIMIT)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RECALL_LIMIT:
         raise ContextToolError(f"limit must be an integer from 1 to {MAX_RECALL_LIMIT}")
     has_range = "start_sequence" in arguments or "end_sequence" in arguments
     has_query = "query" in arguments
-    if has_range == has_query:
-        raise ContextToolError("give either start_sequence and end_sequence, or query")
+    has_critical = "critical_compaction_event_id" in arguments
+    if int(has_range) + int(has_query) + int(has_critical) != 1:
+        raise ContextToolError(
+            "give exactly one of: start_sequence/end_sequence, query, or critical_compaction_event_id"
+        )
     ranges = _summary_ranges(events)
     truncated_items: list[int] = []
     if has_range:
@@ -621,6 +785,39 @@ def recall(
         result: dict[str, Any] = {
             "mode": "range", "start_sequence": start, "end_sequence": end,
             "matched": len(selected),
+        }
+    elif has_critical:
+        critical_id = arguments.get("critical_compaction_event_id")
+        if not isinstance(critical_id, str) or not critical_id.strip() or len(critical_id) > 128:
+            raise ContextToolError("critical_compaction_event_id must be 1-128 characters of text")
+        critical_id = critical_id.strip()
+        summary_entry = next(
+            (row for row in ranges if row[3] == critical_id and row[0] < boundary),
+            None,
+        )
+        if summary_entry is None:
+            raise ContextToolError(
+                "critical_compaction_event_id must name a compaction summary in this lane before the current turn"
+            )
+        eligible_by_seq = {event.sequence: event for event in events if event.sequence < boundary}
+        try:
+            recovered = compaction.recall_critical(session_id, critical_id)
+        except SessionCompactionError as exc:
+            raise ContextToolError(str(exc)) from exc
+        matched_events = [
+            eligible_by_seq[item.sequence]
+            for item in recovered
+            if item.sequence in eligible_by_seq and eligible_by_seq[item.sequence].event_id == item.event_id
+        ]
+        items = [
+            _item(event, _covering(ranges, event.sequence, critical_id))
+            for event in matched_events[:limit]
+        ]
+        truncated_items = [event.sequence for event in matched_events[limit:]]
+        result = {
+            "mode": "critical",
+            "critical_compaction_event_id": critical_id,
+            "matched": len(matched_events),
         }
     else:
         query = arguments.get("query")
@@ -718,6 +915,7 @@ __all__ = [
     "history_entry_bytes",
     "in_flight_boundary",
     "narrative_data",
+    "project_archived_context_json_safe",
     "recall",
     "replacement_content",
 ]

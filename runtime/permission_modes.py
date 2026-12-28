@@ -585,6 +585,11 @@ NON_TOOL_WORK = {"sleep": "safe"}
 NATIVE_MCP_WORK = {
     "compute_submit": "execution",
     "agent_lane": "execution",
+    "agents_mailbox_mutate": "mutation",
+    "hooks_mutate": "mutation",
+    "next_prompt_mutate": "mutation",
+    "reprompt_mutate": "mutation",
+    "watch_mutate": "mutation",
     "compute_cancel": "mutation",
     # Readers of an already placed job: its status, and one bounded,
     # digest-verified artifact returned inline (nothing written, nothing
@@ -602,6 +607,12 @@ NATIVE_MCP_WORK = {
     # claim_check (bootstrap/claim_check_agent_tools.py) only reads files the
     # repository read guard allows and writes nothing.
     "claim_check": "safe",
+    # next_prompt (bootstrap/next_prompt_agent_tools.py) predicts redacted
+    # follow-up prompts read-only and never mutates stored transitions.
+    "next_prompt": "safe",
+    # reprompt_watch (bootstrap/reprompt_watch_agent_tools.py) arms automated
+    # continuation and async-wait wakeup watches; ask before mutating state.
+    "reprompt_watch": "ask",
     "test_run_result": "safe",
     # C++ build tools (bootstrap/build_tools.py). The two readers of the
     # caller's own jobs and the model reader never write or launch;
@@ -813,6 +824,14 @@ READ_BRANCH_WORK = {
     "selfmod_status": "safe",   # /selfmod [status|show|list|history|inspect|diff|tests|backups]
     "goal_status": "safe",      # /goal [show|status|history|proposals]
     "training_status": "safe",  # /training [plan|status|hardware|help]
+    "memory_candidates_preview": "safe",  # /memorycandidates
+    "promotions_preview": "safe",         # /promotions
+    "next_prompt_status": "safe",         # /next [list|json|preview|help|?]
+    "reprompt_status": "safe",            # /reprompt [status|json|help|?]
+    "watch_status": "safe",               # /watch [status|json|help|?]
+    "hooks_read": "safe",                 # /hooks [list|explain|status|help|?]
+    "prewarm_status": "safe",             # /prewarm [json]
+    "prediction_status": "safe",          # /prediction [json]
 }
 
 # Work an HTTP route performs without fronting a registered tool, graded
@@ -1856,29 +1875,31 @@ def host_is_elevated() -> bool:
 # --- classification -------------------------------------------------------
 
 
-def _host_traits_for(tool_name: str):
+_UNSET_COMMAND = object()
+
+
+def _host_traits_for(tool_name: str, *, _command=_UNSET_COMMAND):
     """Return the host-owned traits for a built-in, when the registry provides them.
 
     Kept lazy for the same reason as ``command_catalog``: this root compatibility
     module must remain importable without importing the packaged application.
     """
     try:
+        if _command is _UNSET_COMMAND:
+            import command_catalog
+            cmd = command_catalog.by_name("/" + str(tool_name or "").strip().lstrip("/"))
+        else:
+            cmd = _command
+        if cmd is not None and cmd.native and not cmd.tool:
+            return None
         from sonder_runtime.domain.tools.builtin_traits import builtin_traits
         return builtin_traits(tool_name)
     except Exception:
         return None
 
 
-def _catalog_risk_of(tool_name: str) -> str:
-    """Risk class for a tool, from the command catalog, with execution split out.
-
-    ``dangerous`` is resolved FIRST and deliberately outranks ``execution``.
-    Checking execution first let a tool that is both -- ``self_heal_repair`` is
-    in ``EXECUTION_TOOLS`` and in the catalog's dangerous set -- report as
-    merely ``execution``, which ``auto`` allows outright. That silently broke
-    the one guarantee this module advertises, so the precedence is now
-    dangerous > execution > whatever the catalog says.
-    """
+def _catalog_risk_and_command(tool_name: str) -> tuple[str, object]:
+    """Resolve ``(risk, command)`` with a single ``command_catalog.by_name`` lookup."""
     name = str(tool_name or "").strip().lstrip("/")
     if not name:
         # Fail closed. An empty name dispatches nothing today, but returning
@@ -1887,7 +1908,7 @@ def _catalog_risk_of(tool_name: str) -> str:
         # "ask": ``decide(interactive=False)`` allows that, so the comment
         # stayed false for a second reason. UNCLASSIFIED is the grade that
         # actually keeps the promise.
-        return UNCLASSIFIED
+        return UNCLASSIFIED, None
     catalogued = ""
     try:
         import command_catalog
@@ -1898,7 +1919,7 @@ def _catalog_risk_of(tool_name: str) -> str:
         # tables at the bottom, so a partially-initialised server (the case
         # where an import fails) got a confident grade from a table instead
         # of the refusal the branch below returns for the same condition.
-        return UNCLASSIFIED
+        return UNCLASSIFIED, None
     try:
         command = command_catalog.by_name("/" + name)
     except Exception:
@@ -1928,31 +1949,48 @@ def _catalog_risk_of(tool_name: str) -> str:
         # ``EXECUTION_TOOLS``, so blind it graded ``execution``, which ``auto``
         # ALLOWS outright. The gate cannot know WHY it went blind, only that
         # it did, so every way of going blind must grade the same.
-        return UNCLASSIFIED
+        return UNCLASSIFIED, None
     if command is not None:
         catalogued = command.risk
     if catalogued == "dangerous":
-        return "dangerous"
+        return "dangerous", command
     if name in EXECUTION_TOOLS or name in EXECUTION_COMMANDS or name in NATIVE_EXECUTION_TOOLS:
-        return "execution"
+        return "execution", command
     if name in MUTATION_TOOLS:
-        return "mutation"
+        return "mutation", command
     if catalogued:
-        return catalogued
+        return catalogued, command
     if name in NATIVE_MCP_WORK:
-        return NATIVE_MCP_WORK[name]
+        return NATIVE_MCP_WORK[name], command
     # Work that fronts no registered tool, graded because it was declared.
     # Checked after the catalog so a real tool of the same name always wins.
     if name in NON_TOOL_WORK:
-        return NON_TOOL_WORK[name]
+        return NON_TOOL_WORK[name], command
     if name in READ_BRANCH_WORK:
-        return READ_BRANCH_WORK[name]
+        return READ_BRANCH_WORK[name], command
     if name in HTTP_ROUTE_WORK:
-        return HTTP_ROUTE_WORK[name]
+        return HTTP_ROUTE_WORK[name], command
     # Nothing knows this name. Not "probably fine, ask someone" -- that
     # answer was indistinguishable from a catalogued ``ask`` and, with nobody
     # to ask, indistinguishable from ``allow``. Say the classifier failed.
-    return UNCLASSIFIED
+    return UNCLASSIFIED, command
+
+
+def _catalog_risk_of(tool_name: str) -> str:
+    """Risk class for a tool, from the command catalog, with execution split out.
+
+    ``dangerous`` is resolved FIRST and deliberately outranks ``execution``.
+    Checking execution first let a tool that is both -- ``self_heal_repair`` is
+    in ``EXECUTION_TOOLS`` and in the catalog's dangerous set -- report as
+    merely ``execution``, which ``auto`` allows outright. That silently broke
+    the one guarantee this module advertises, so the precedence is now
+    dangerous > execution > whatever the catalog says.
+    """
+    return _catalog_risk_and_command(tool_name)[0]
+
+
+_DEFAULT_CATALOG_RISK_OF = _catalog_risk_of
+_DEFAULT_HOST_TRAITS_FOR = _host_traits_for
 
 
 def risk_of(tool_name: str, *, traits=None) -> str:
@@ -1965,12 +2003,18 @@ def risk_of(tool_name: str, *, traits=None) -> str:
     from sonder_runtime.domain.tools.traits import TriState
 
     name = str(tool_name or "").strip().lstrip("/")
-    base = _catalog_risk_of(name)
-    if traits is None:
-        traits = _host_traits_for(name)
-    if traits is None:
-        return base
+    if _catalog_risk_of is _DEFAULT_CATALOG_RISK_OF:
+        base, cmd = _catalog_risk_and_command(name)
+    else:
+        base, cmd = _catalog_risk_of(name), _UNSET_COMMAND
     if base in {"dangerous", UNCLASSIFIED}:
+        return base
+    if traits is None:
+        if _host_traits_for is _DEFAULT_HOST_TRAITS_FOR:
+            traits = _host_traits_for(name, _command=cmd)
+        else:
+            traits = _host_traits_for(name)
+    if traits is None:
         return base
     if getattr(traits, "host_declared", False) is True:
         if getattr(traits, "destructive", None) is TriState.TRUE:

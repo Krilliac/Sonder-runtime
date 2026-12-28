@@ -18,6 +18,7 @@ CODE_GATE_SIGNS = re.compile(
 # content (web pages, files, documents, memory, CLI output, child boards).
 _TAINT_FREE_AUTO_VERIFY_TOOLS: frozenset[str] = frozenset({
     "run_code", "tool_search", "tool_help", "math_eval",
+    "generate_thinking", "final", "docs", "clock_now",
     "status", "diagnostics", "toolchain_status", "tool_inventory", "context_health",
 })
 _NO_RUN_INTENT_RE = re.compile(

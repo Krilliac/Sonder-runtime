@@ -48,6 +48,7 @@ class Runtime:
     execution: ExecutionApplicationFacade | None = None
     tools: ToolApplicationFacade | None = None
     protocol: ProtocolApplicationFacade | None = None
+    external_mcp: object | None = None
 
     @property
     def model_gateway_facade(self) -> ModelGatewayFacade:
@@ -64,6 +65,10 @@ def build_runtime(
     route_bindings: Mapping[LogicalRole, RoleBinding] | None = None,
     route_health: Mapping[str, ProviderHealth] | None = None,
     production_route_policy: bool = False,
+    external_mcp_config: Mapping[str, object] | None = None,
+    external_mcp_transport: object | None = None,
+    external_mcp_secret_resolver: Callable[[str], str | None] | None = None,
+    external_mcp_capabilities: frozenset[str] = frozenset({"read"}),
 ) -> Runtime:
     """Assemble the graph; host opt-in gates every public model gateway call."""
     production_evidence = None
@@ -102,6 +107,15 @@ def build_runtime(
         if not matched:
             raise ValueError("identity-bound route differs from the configured provider")
     gateway: ModelGateway = build_model_gateway(bindings)
+    def _emit_route_outcome(payload: dict[str, object]) -> None:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug(
+            "route.outcome model=%s unit_budget_ok=%s",
+            payload.get("model"),
+            payload.get("within_budget"),
+        )
+
     if production_evidence is not None:
         from ..application.routing.evidence_gateway import CapabilityEvidenceGateway
         from .inference.capability_evidence import (
@@ -113,9 +127,13 @@ def build_runtime(
         gateway = CapabilityEvidenceGateway(
             gateway, production_evidence, request_identity, mode=capability_routing_mode(),
             identity_key_for=request_identity_key,
+            outcome_observer=_emit_route_outcome,
         )
     if route_evidence is None:
-        model_routes = ModelGatewayFacade(gateway)
+        model_routes = ModelGatewayFacade(
+            gateway,
+            route_telemetry_emitter=_emit_route_outcome,
+        )
     else:
         provider_ids = {binding.provider_id for binding in route_bindings.values()}
         if len(provider_ids) != 1:
@@ -125,6 +143,7 @@ def build_runtime(
             gateway, providers={provider_id: gateway}, bindings=route_bindings,
             health=route_health, recent_evidence=route_evidence,
             identity_for=route_identity_for,
+            route_telemetry_emitter=_emit_route_outcome,
         )
     # This graph is intentionally inert until a host supplies provider
     # adapters.  Its policy and executor defaults remain fail-closed.
@@ -154,6 +173,18 @@ def build_runtime(
             agent_registry.register_workbench_modes()
         return agent_registry
 
+    external_mcp_bridge: object | None = None
+    if external_mcp_config is not None:
+        from .external_mcp import ExternalMcpBridge
+
+        external_mcp_bridge = ExternalMcpBridge.from_mapping(
+            external_mcp_config,
+            transport=external_mcp_transport,  # type: ignore[arg-type]
+            events=LoggingEventSink(),
+            secret_resolver=external_mcp_secret_resolver,
+            enabled_capabilities=external_mcp_capabilities,
+        )
+
     return Runtime(
         config=config,
         capabilities=capabilities,
@@ -167,4 +198,5 @@ def build_runtime(
         execution=execution,
         tools=tools,
         protocol=protocol,
+        external_mcp=external_mcp_bridge,
     )

@@ -62,3 +62,27 @@ def test_local_observability_uses_canonical_logging_identity_and_redaction():
         secret_values=("local-secret",), env={},
     )
     assert redactor.redact("value=local-secret") == "value=[REDACTED]"
+
+
+_R1_NON_STAGE2_ASCII_CRED_SHAPES = (
+    "api--key: supersecret123",
+    "api__key: supersecret123",
+    "secret--access--key: supersecret123",
+    "aws__secret_access_key: supersecret123",
+    "secret_access__key: supersecret123",
+    "`token`: supersecret123",
+    "`password`=supersecret123",
+    "token\\: supersecret123",
+    "password`: supersecret123",
+)
+
+
+def test_platform_redactor_scrubs_repeated_separator_and_backtick_escaped_cred_keys():
+    redactor = runtime_logging.Redactor(env={})
+    for sample in _R1_NON_STAGE2_ASCII_CRED_SHAPES:
+        out = redactor.redact(sample)
+        assert out != runtime_logging.REDACTION_FAILED, sample
+        assert "supersecret123" not in out, (sample, out)
+        assert "[REDACTED]" in out, (sample, out)
+        assert redactor.redact(out) == out, (sample, out)
+

@@ -1744,6 +1744,15 @@ def protected_project_roots() -> tuple[Path, ...]:
     return _project_roots()[0]
 
 
+def protected_roots_status() -> dict[str, object]:
+    """Return a content-free count summary of protected project roots (zero raw paths)."""
+    roots = protected_project_roots()
+    return {
+        "protected_root_count": len(roots),
+        "configured": len(roots) > 0,
+    }
+
+
 _WIN_LINK_API: tuple | None = None
 
 

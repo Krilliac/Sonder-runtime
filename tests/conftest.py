@@ -457,6 +457,7 @@ def _configure_http_legacy_boundary(monkeypatch):
     # a small runtime double cannot leak that process-global composition state
     # into the next test (especially under xdist workers).
     monkeypatch.setattr(serve, "_LEGACY_RUNTIME", server)
+    monkeypatch.setattr(serve, "grounding", serve.grounding)
     monkeypatch.setattr(repl, "_legacy_runtime", server)
     from sonder_runtime.adapters.inference.ollama_gateway import OllamaGateway
 

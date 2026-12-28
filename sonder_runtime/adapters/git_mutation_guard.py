@@ -198,14 +198,46 @@ def guard_git_mutation(root, operation, *, wait_seconds=None):
         slot.release()
 
 
-def guard_snapshot() -> dict:
+def _sanitize_worktree_label(key: str) -> str:
+    """Return a bounded basename label with no drive letter or path separators."""
+    normalized = str(key or "").replace("\\", "/").rstrip("/")
+    basename = normalized.rsplit("/", 1)[-1] if normalized else ""
+    if not basename or ":" in basename:
+        return "root"
+    safe = "".join(
+        ch for ch in basename if 32 <= ord(ch) < 127 and ch not in ":/\\"
+    )[:128]
+    return safe or "worktree"
+
+
+def guard_snapshot(*, redact_paths: bool = False) -> dict:
     """Bounded telemetry for status surfaces and tests."""
     with _state_lock:
+        if not redact_paths:
+            return {
+                "guard": GUARD_NAME,
+                "admitted": _stats["admitted"],
+                "refused": _stats["refused"],
+                "active": {key: holder.operation for key, holder in _holders.items()},
+            }
+        redacted_active: dict[str, str] = {}
+        for key, holder in _holders.items():
+            label = _sanitize_worktree_label(key)
+            entry_key = label
+            count = 1
+            while entry_key in redacted_active:
+                count += 1
+                entry_key = f"{label}#{count}"
+            op_text = "".join(
+                ch for ch in str(holder.operation) if 32 <= ord(ch) < 127
+            )[:128]
+            redacted_active[entry_key] = op_text
         return {
             "guard": GUARD_NAME,
             "admitted": _stats["admitted"],
             "refused": _stats["refused"],
-            "active": {key: holder.operation for key, holder in _holders.items()},
+            "active_count": len(_holders),
+            "active": redacted_active,
         }
 
 

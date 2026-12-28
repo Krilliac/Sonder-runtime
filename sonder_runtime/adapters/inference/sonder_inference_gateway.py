@@ -56,11 +56,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Sequence, TypeVar
@@ -74,10 +76,26 @@ from ...application.context import (
     current_task_id,
     local_owner_context,
 )
+from ...application.observability.prediction_reprompt_status import scrub_doctor_text
 from ...application.observability.trace_context import child_context, format_traceparent
-from ...application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
+from ...application.ports.code_infill import (
+    DEFAULT_INFILL_MAX_TOKENS,
+    DEFAULT_INFILL_TIER,
+    MAX_INFILL_AFFIX_CHARS,
+    CodeInfillRequest,
+    CodeInfillResponse,
+    normalize_infill_extra,
+)
+from ...application.model_batching import (
+    MAX_BATCH_REQUESTS,
+    MAX_BATCH_WORKERS,
+    generate_batch_with_plan,
+    plan_model_request_batch,
+    request_disables_cache_retention,
+)
 from ...application.ports.model_gateway import (
     Embedding,
+    ModelBatchOutcome,
     ModelRequest,
     ModelResponse,
     RerankScore,
@@ -87,7 +105,7 @@ from ...application.ports.model_gateway import (
 from ...application.ports.model_gateway_contract import Capability, CapabilityHealth
 from ...application.session.provider_attempts import report_provider_retry
 from .log_safe import redact_url, urlsplit_or_none
-from .si_text_capture import ENV_ALLOW_TEXT_CAPTURE, no_capture_headers
+from .si_text_capture import ENV_ALLOW_TEXT_CAPTURE, NO_CAPTURE_HEADER, no_capture_headers
 from ...domain.common.errors import (
     Cancelled,
     CapacityExceeded,
@@ -116,6 +134,7 @@ from ...domain.routing.node_health_gate import (
     NodeHealthGate,
 )
 from ...domain.routing.prefix_locality import (
+    DEFAULT_GROUP_MIN_PREFIX_CHARS,
     DEFAULT_MAX_LOCALITY_ENTRIES,
     LocalityMatch,
     PrefixLocalityTable,
@@ -147,6 +166,7 @@ from .exchange_transport import (
     _is_cancelled,  # noqa: F401  (re-exported)
     _read_bounded,
     _tls_context,  # noqa: F401  (re-exported)
+    connect_timeout_scope,
     trust_scope,
 )
 from .openai_compat_gateway import (
@@ -161,13 +181,20 @@ from .si_infill import (
     COMPLETIONS_PATH,
     FIM_MARKERS,
     INFILL_PATH,
+    V1_INFILL_PATH,
     build_completions_payload,
     build_infill_payload,
     parse_completions_response,
     parse_infill_response,
     suffix_unsupported,
 )
-from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
+from .si_response_meta import (
+    WarningDeduper,
+    complete_counts_from_total,
+    has_empty_content_at_length_signal,
+    parse_si_meta,
+    resolve_empty_content_at_length_text,
+)
 from .sse_stream import StreamErrorEvent, post_streaming, stall_limits
 from .telemetry import from_openai_compatible
 
@@ -181,8 +208,78 @@ PLAN_SCHEMA = "sonder.inference.plan/1"
 PLAN_PATH = "/v1/sonder/plan"
 SCORE_PATH = "/v1/score"
 DETOKENIZE_PATH = "/v1/detokenize"
+KV_PREFIX_REVOKE_PATH = "/v1/sonder/kv-prefix/revoke"
+KV_PREFIX_INSPECT_PATH = "/v1/sonder/kv-prefix/inspect"
+W2_REPACK_PLAN_PATH = "/v1/sonder/w2-repack/plan"
+KV_PREFIX_INSPECT_SCHEMA = "sonder.runtime.kv_prefix_inspect/1"
+KV_PREFIX_INSPECT_RECEIPT_SCHEMA = "sonder.inference.kv_prefix_inspect_receipt/1"
+W2_REPACK_PLAN_REQUEST_SCHEMA = "sonder.runtime.w2_repack_plan_request/1"
+W2_REPACK_PLAN_RECEIPT_SCHEMA = "sonder.inference.w2_repack_plan_receipt/1"
+_LOOPBACK_RECEIPT_BODY_LIMIT = 4096
+_KV_INSPECT_MAX_DFT_BYTES = 8 * 1024 * 1024
+_KV_INSPECT_MAX_MTP_LEN = 65536
+_W2_PLAN_MAX_BLOCKS = 16_777_216
+_JS_MAX_SAFE_INT = (1 << 53) - 1
+_HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_W2_PLAN_REASON_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
+_W2_REASON_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:"
+    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r")"
+)
+_KV_INSPECT_ZERO_ON_MISS_KEYS = (
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "pin_count",
+)
+_KV_INSPECT_RECEIPT_KEYS = frozenset({
+    "ok",
+    "schema",
+    "found",
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "soft_lease_active",
+    "pin_count",
+    "pinned_entries",
+})
+_W2_PLAN_RECEIPT_KEYS = frozenset({
+    "ok",
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "execution_tier",
+    "meets_2048_floor",
+    "igpu_isolated_verified",
+    "training_active",
+    "estimated_ccd1_us",
+    "estimated_igpu_us",
+    "reason",
+})
+_KV_INSPECT_INT_KEYS = (
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "pin_count",
+    "pinned_entries",
+)
 PLAN_TIMEOUT_SECONDS = 5.0
 DETOKENIZE_TIMEOUT_SECONDS = 2.0
+KV_PREFIX_REVOKE_TIMEOUT_SECONDS = 0.5
 MAX_SCORE_PAIRS = 256
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
@@ -198,6 +295,12 @@ DEFAULT_STREAM_FIRST_CONTENT_SECONDS = 0.0
 MAX_STREAM_STALL_SECONDS = 86_400.0
 DEFAULT_HEALTH_TTL_SECONDS = 5.0
 HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
+# Cold ``/v1/sonder/identity`` streams a SHA-256 over the GGUF file and primes
+# platform GPU inventory on the first call after startup, which can exceed the
+# health probe budget while TCP connection establishment remains tightly bounded.
+IDENTITY_COLD_TIMEOUT_SECONDS = 30.0
+# Status/display reads should not stall on a cold SHA-256 identity probe.
+IDENTITY_DISPLAY_TIMEOUT_SECONDS = 2.0
 # ``/v1/models`` launch-profile metadata is optional display and routing
 # data; a slow endpoint must not hold a status read or a chat turn long.
 MODELS_PROBE_TIMEOUT_SECONDS = 2.0
@@ -303,10 +406,34 @@ TELEMETRY_PATHS = MappingProxyType({
 CAPABILITIES = frozenset({GATEWAY_CAPABILITY_CHAT, GATEWAY_CAPABILITY_FIXED_ENDPOINT})
 STATUS_KEYS = (
     "provider", "state", "healthy", "checked_at", "detail", "capabilities",
-    "base_url", "version", "api_version", "models", "synthetic", "identity",
+    "base_url", "base_url_source", "version", "api_version", "models", "synthetic", "identity",
     "telemetry", "fallback", "fallback_count", "tier_models",
     "busy", "workers", "tier_context", "node_health", "prefix_locality",
+    "batch_coalescing",
 )
+_ALLOWED_BASE_URL_SOURCES = frozenset({"env", "ready_file", "default", "private_worker"})
+_PROCESS_COALESCING_LOCK = threading.Lock()
+_PROCESS_GATEWAY_OBSERVED = False
+_PROCESS_LAST_BATCH_COALESCING: dict[str, object] | None = None
+
+
+def get_process_gateway_coalescing() -> tuple[bool, dict[str, object] | None]:
+    """Return ``(has_gateway, last_batch_coalescing)`` for this process."""
+    with _PROCESS_COALESCING_LOCK:
+        snap = (
+            dict(_PROCESS_LAST_BATCH_COALESCING)
+            if isinstance(_PROCESS_LAST_BATCH_COALESCING, dict)
+            else None
+        )
+        return _PROCESS_GATEWAY_OBSERVED, snap
+
+
+def reset_process_gateway_coalescing_for_tests() -> None:
+    """Reset process-level gateway coalescing tracking (tests only)."""
+    global _PROCESS_GATEWAY_OBSERVED, _PROCESS_LAST_BATCH_COALESCING
+    with _PROCESS_COALESCING_LOCK:
+        _PROCESS_GATEWAY_OBSERVED = False
+        _PROCESS_LAST_BATCH_COALESCING = None
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 _MODEL_ID = re.compile(r"[^\s]{1,128}\Z")
@@ -394,13 +521,26 @@ _FORWARDED_OPTIONS = {
     "repeat_last_n": "repeat_last_n",
     "num_ctx": "num_ctx",
     "num_predict": "max_tokens",
+    "max_tokens": "max_tokens",
 }
-_INTEGER_OPTIONS = frozenset({"top_k", "seed", "repeat_last_n", "num_ctx", "num_predict"})
+_INTEGER_OPTIONS = frozenset({"top_k", "seed", "repeat_last_n", "num_ctx", "num_predict", "max_tokens"})
 # Requests this gateway always refuses locally (legacy functions and Ollama schema
 # format).  OpenAI ``tools``, ``tool_choice``, ``response_format``, ``logprobs``
 # and ``embeddings`` are validated locally and gated on advertised server capability.
 _UNSUPPORTED_OPTIONS = ("format", "functions")
 from .si_chat_codec import _encode_image_content_parts
+
+
+class _IdentityFlight:
+    """Single-flight coordination state for one ``(base_url, model)`` identity probe."""
+
+    __slots__ = ("event", "display_only", "observation", "error")
+
+    def __init__(self, *, display_only: bool) -> None:
+        self.event = threading.Event()
+        self.display_only = display_only
+        self.observation: IdentityObservation | None = None
+        self.error: BaseException | None = None
 
 
 class SonderInferenceUnreachable(DependencyUnavailable):
@@ -510,6 +650,120 @@ def _capability_names(value: object) -> set[str]:
     if isinstance(value, (list, tuple, set, frozenset)):
         return {item.strip().lower() for item in value if isinstance(item, str)}
     return set()
+
+
+def _reject_nonfinite_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {token!r}")
+
+
+def _is_printable_ascii_bounded(value: object, *, max_len: int = 128) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= max_len
+        and all(0x20 <= ord(ch) <= 0x7E for ch in value)
+    )
+
+
+def _is_valid_nonneg_us(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    fval = float(value)
+    return math.isfinite(fval) and fval >= 0.0
+
+
+def _validate_kv_prefix_inspect_receipt(doc: object) -> dict[str, object] | None:
+    if not isinstance(doc, dict) or set(doc.keys()) != _KV_INSPECT_RECEIPT_KEYS:
+        return None
+    if doc.get("ok") is not True or doc.get("schema") != KV_PREFIX_INSPECT_RECEIPT_SCHEMA:
+        return None
+    found = doc.get("found")
+    soft_lease = doc.get("soft_lease_active")
+    if type(found) is not bool or type(soft_lease) is not bool:
+        return None
+    ints: dict[str, int] = {}
+    for key in _KV_INSPECT_INT_KEYS:
+        val = doc.get(key)
+        if type(val) is not int or not (0 <= val <= _JS_MAX_SAFE_INT):
+            return None
+        ints[key] = val
+    if ints["dft_state_blob_bytes"] > _KV_INSPECT_MAX_DFT_BYTES:
+        return None
+    if ints["mtp_pending_h_len"] > _KV_INSPECT_MAX_MTP_LEN:
+        return None
+    if ints["dft_state_blob_bytes"] + ints["mtp_pending_h_len"] * 4 > ints["payload_bytes"]:
+        return None
+    if not found and (soft_lease or any(ints[k] != 0 for k in _KV_INSPECT_ZERO_ON_MISS_KEYS)):
+        return None
+    return {
+        "schema": KV_PREFIX_INSPECT_RECEIPT_SCHEMA,
+        "found": found,
+        "payload_bytes": ints["payload_bytes"],
+        "dft_state_blob_bytes": ints["dft_state_blob_bytes"],
+        "mtp_pending_h_len": ints["mtp_pending_h_len"],
+        "token_count": ints["token_count"],
+        "reuse_count": ints["reuse_count"],
+        "soft_lease_active": soft_lease,
+        "pin_count": ints["pin_count"],
+        "pinned_entries": ints["pinned_entries"],
+    }
+
+
+def _validate_w2_repack_plan_receipt(doc: object) -> dict[str, object] | None:
+    if not isinstance(doc, dict) or set(doc.keys()) != _W2_PLAN_RECEIPT_KEYS:
+        return None
+    if doc.get("ok") is not True or doc.get("schema") != W2_REPACK_PLAN_RECEIPT_SCHEMA:
+        return None
+    fmt = doc.get("format")
+    if fmt not in ("pq2_0", "q4_0"):
+        return None
+    blocks = doc.get("blocks")
+    had32_groups = doc.get("had32_groups")
+    if type(blocks) is not int or not (0 <= blocks <= _W2_PLAN_MAX_BLOCKS):
+        return None
+    expected_groups = blocks * 4 if fmt == "pq2_0" else blocks
+    if type(had32_groups) is not int or had32_groups != expected_groups:
+        return None
+    tier = doc.get("execution_tier")
+    if tier not in ("CPU_CCD1_AVX2", "IGPU_RDNA2_AUX"):
+        return None
+    meets_floor = doc.get("meets_2048_floor")
+    igpu_verified = doc.get("igpu_isolated_verified")
+    training_active = doc.get("training_active")
+    if (
+        type(meets_floor) is not bool
+        or type(igpu_verified) is not bool
+        or type(training_active) is not bool
+    ):
+        return None
+    if meets_floor != (had32_groups >= 2048):
+        return None
+    if (training_active or not meets_floor or not igpu_verified) and tier != "CPU_CCD1_AVX2":
+        return None
+    est_ccd1 = doc.get("estimated_ccd1_us")
+    est_igpu = doc.get("estimated_igpu_us")
+    if not _is_valid_nonneg_us(est_ccd1) or not _is_valid_nonneg_us(est_igpu):
+        return None
+    assert isinstance(est_ccd1, (int, float)) and isinstance(est_igpu, (int, float))
+    reason = doc.get("reason")
+    if (
+        not isinstance(reason, str)
+        or not _W2_PLAN_REASON_RE.fullmatch(reason)
+        or _W2_REASON_SECRET_RE.search(reason) is not None
+    ):
+        return None
+    return {
+        "schema": W2_REPACK_PLAN_RECEIPT_SCHEMA,
+        "format": fmt,
+        "blocks": blocks,
+        "had32_groups": had32_groups,
+        "execution_tier": tier,
+        "meets_2048_floor": meets_floor,
+        "igpu_isolated_verified": igpu_verified,
+        "training_active": training_active,
+        "estimated_ccd1_us": float(est_ccd1),
+        "estimated_igpu_us": float(est_igpu),
+        "reason": reason,
+    }
 
 
 def _document_advertises_markers(
@@ -1708,6 +1962,21 @@ def _deadline_header_ms(context: OperationContext) -> int | None:
     return min(max(1, math.ceil(remaining * 1000.0)), _MAX_DEADLINE_MS)
 
 
+_FORCE_NO_CAPTURE: ContextVar[bool] = ContextVar("si_force_no_capture", default=False)
+
+
+@contextmanager
+def _force_no_capture_scope(active: bool) -> Iterator[None]:
+    if not active:
+        yield
+        return
+    token = _FORCE_NO_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _FORCE_NO_CAPTURE.reset(token)
+
+
 def correlation_headers(
     context: OperationContext, env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -1716,8 +1985,13 @@ def correlation_headers(
     ``X-Sonder-No-Capture: 1`` is sent on every call unless the operator set
     ``SONDER_INFERENCE_ALLOW_TEXT_CAPTURE`` to an on value: Inference's
     telemetry text capture is an opt-in the runtime never granted by default.
+    Per-request ``no_cache_retain`` forces ``X-Sonder-No-Capture: 1`` regardless
+    of ambient environment settings and suppresses session agent linkage.
     """
+    forced_private = _FORCE_NO_CAPTURE.get()
     headers: dict[str, str] = dict(no_capture_headers(env))
+    if forced_private:
+        headers[NO_CAPTURE_HEADER] = "1"
     task = context.task_id
     if isinstance(task, str) and CORRELATION_VALUE.fullmatch(task):
         headers["X-Sonder-Task-Id"] = task
@@ -1734,7 +2008,7 @@ def correlation_headers(
     operation = _conversation_context(context)
     priority = {"http": "interactive", "repl": "interactive", "mcp": "interactive",
                 "worker": "subagent", "system": "background"}.get(operation.source)
-    session = _conversation_key(context)
+    session = None if forced_private else _conversation_key(context)
     if session and (operation.source == "worker" or session.startswith(("standalone-", "repl-work-"))):
         headers["X-Sonder-Agent-Id"] = session
         priority = "subagent"
@@ -1797,10 +2071,24 @@ def _error_fields(body: bytes) -> tuple[str, str]:
     return _error_document_fields(document, bound_message=False)
 
 
-def _response_timings(timings: dict, usage: dict) -> dict[str, int | float] | None:
+def _response_timings(timings: dict, usage: dict) -> dict[str, int | float | str] | None:
     """Only bounded backend measurements belong in the response/activity feed."""
-    result: dict[str, int | float] = {}
-    for key in ("cache_n", "prompt_n", "predicted_n", "queue_ms", "draft_n", "draft_n_accepted"):
+    from ...application.ports.model_gateway import (
+        sanitize_draft_token_pair,
+        sanitize_lex_receipt_sha256,
+        sanitize_spec_method,
+    )
+
+    result: dict[str, int | float | str] = {}
+    for key in (
+        "cache_n",
+        "prompt_n",
+        "predicted_n",
+        "queue_ms",
+        "draft_n",
+        "draft_n_accepted",
+        "touched_vocab",
+    ):
         value = timings.get(key)
         if key == "queue_ms":
             valid = type(value) in (int, float) and 0 <= value <= 86_400_000
@@ -1808,12 +2096,1615 @@ def _response_timings(timings: dict, usage: dict) -> dict[str, int | float] | No
             valid = type(value) is int and 0 <= value <= 1_000_000_000
         if valid:
             result[key] = value
+    proposed, accepted = sanitize_draft_token_pair(
+        timings.get("proposed_draft_tokens"),
+        timings.get("accepted_draft_tokens"),
+    )
+    if proposed is not None and accepted is not None:
+        result["proposed_draft_tokens"] = proposed
+        result["accepted_draft_tokens"] = accepted
+    spec_method = sanitize_spec_method(timings.get("effective_spec_method"))
+    if spec_method is not None:
+        result["effective_spec_method"] = spec_method
+    receipt = sanitize_lex_receipt_sha256(timings.get("lex_receipt_sha256"))
+    if receipt is not None:
+        result["lex_receipt_sha256"] = receipt
     if "cache_n" not in result:
         details = usage.get("prompt_tokens_details")
         cached = details.get("cached_tokens") if isinstance(details, dict) else None
         if type(cached) is int and 0 <= cached <= 1_000_000_000:
             result["cache_n"] = cached
     return result or None
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicKvCapacityProjection:
+    """Closed typed projection of SI ``residency.dynamic_kv_capacity`` (Seam 3)."""
+
+    used_blocks: int
+    total_blocks: int
+    deficit_blocks: int
+    block_size_tokens: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "used_blocks": self.used_blocks,
+            "total_blocks": self.total_blocks,
+            "deficit_blocks": self.deficit_blocks,
+        }
+        if self.block_size_tokens is not None:
+            out["block_size_tokens"] = self.block_size_tokens
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class BatchPlannerPreemptionProjection:
+    """Closed typed projection of SI ``runtime.diagnostics.batch_planner`` (Seam 3/5)."""
+
+    active_preemptions: int
+    spill_count: int
+    recompute_count: int
+    last_recompute_us: float | None = None
+    last_spill_us: float | None = None
+    last_used_spill: bool | None = None
+    last_victim_action: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "active_preemptions": self.active_preemptions,
+            "spill_count": self.spill_count,
+            "recompute_count": self.recompute_count,
+            "last_recompute_us": self.last_recompute_us,
+            "last_spill_us": self.last_spill_us,
+            "last_used_spill": self.last_used_spill,
+            "last_victim_action": self.last_victim_action,
+        }
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class BatchPlannerEstimatorProjection:
+    """Closed typed projection of SI Wave-15U ``batch_planner`` cost-estimator telemetry."""
+
+    total_samples: int
+    decode_samples: int
+    mixed_samples: int
+    last_observed_ms: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "estimator_total_samples": self.total_samples,
+            "estimator_decode_samples": self.decode_samples,
+            "estimator_mixed_samples": self.mixed_samples,
+            "estimator_last_observed_ms": self.last_observed_ms,
+        }
+
+
+_MAX_MOE_ROUTING_EVENT_NODES = 240
+_MAX_MODEL_FOOTPRINTS = 64
+
+
+@dataclass(frozen=True, slots=True)
+class MoeRoutingTruncationProjection:
+    """Closed typed projection of SI ``moe_routing`` truncation metadata (Seam 4)."""
+
+    schema: str
+    truncated: bool
+    omitted_layers: int
+    omitted_experts: int
+    reported_layers: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "schema": self.schema,
+            "truncated": self.truncated,
+            "omitted_layers": self.omitted_layers,
+            "omitted_experts": self.omitted_experts,
+        }
+        if self.reported_layers is not None:
+            out["reported_layers"] = self.reported_layers
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ModelFootprintProjection:
+    """Closed typed projection of SI ``models[].footprint`` RAM/VRAM byte counts (Seam 5)."""
+
+    model_id: str
+    ram_bytes: int | None
+    vram_bytes: int | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_id": self.model_id,
+            "ram": self.ram_bytes,
+            "vram": self.vram_bytes,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FusedQ8LmHeadProjection:
+    """Closed typed projection of SI ``fused_q8_lm_head`` diagnostics counters (Seam 5 / Wave-15S)."""
+
+    attempts: int
+    hits: int
+    fallbacks: int
+    topk_gumbel_calls: int = 0
+    topk_gumbel_hits: int = 0
+    topk_gumbel_fallbacks: int = 0
+    wave15i_calls: int = 0
+    wave15i_hits: int = 0
+    wave15i_fallbacks: int = 0
+    has_per_path_breakdown: bool = False
+    enabled: bool | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "attempts": self.attempts,
+            "hits": self.hits,
+            "fallbacks": self.fallbacks,
+            "topk_gumbel_calls": self.topk_gumbel_calls,
+            "topk_gumbel_hits": self.topk_gumbel_hits,
+            "topk_gumbel_fallbacks": self.topk_gumbel_fallbacks,
+            "wave15i_calls": self.wave15i_calls,
+            "wave15i_hits": self.wave15i_hits,
+            "wave15i_fallbacks": self.wave15i_fallbacks,
+            "has_per_path_breakdown": self.has_per_path_breakdown,
+        }
+        if self.enabled is not None:
+            out["enabled"] = self.enabled
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class TreeDraftVerifyProjection:
+    """Closed typed projection of SI ``tree_draft_verify`` diagnostics counters (Wave-15S)."""
+
+    calls: int
+    invalid_fallbacks: int
+    accepted_draws: int
+    resampled_draws: int
+    total_attempts: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "calls": self.calls,
+            "invalid_fallbacks": self.invalid_fallbacks,
+            "accepted_draws": self.accepted_draws,
+            "resampled_draws": self.resampled_draws,
+            "total_attempts": self.total_attempts,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixCoalescerProjection:
+    """Closed typed projection of SI ``prefix_coalescer`` diagnostics (Wave-15T)."""
+
+    coalesced_groups: int
+    coalesced_followers: int
+    coalesced_tokens_saved: int
+    coalesce_fallbacks_timeout: int
+    coalesce_fallbacks_producer_failed: int
+    coalescer_active_groups: int
+    active_slots: int = 0
+    producer_slots: int = 0
+    held_follower_slots: int = 0
+    has_role_breakdown: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "coalesced_groups": self.coalesced_groups,
+            "coalesced_followers": self.coalesced_followers,
+            "coalesced_tokens_saved": self.coalesced_tokens_saved,
+            "coalesce_fallbacks_timeout": self.coalesce_fallbacks_timeout,
+            "coalesce_fallbacks_producer_failed": self.coalesce_fallbacks_producer_failed,
+            "coalescer_active_groups": self.coalescer_active_groups,
+            "active_slots": self.active_slots,
+            "producer_slots": self.producer_slots,
+            "held_follower_slots": self.held_follower_slots,
+            "has_role_breakdown": self.has_role_breakdown,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FusedQ4CpuMoeProjection:
+    """Closed typed projection of SI ``fused_q4_cpu_moe_swiglu`` diagnostics (Wave-15W)."""
+
+    requested: bool
+    effective: bool
+    executed: int
+    resident_bytes: int
+    down_had32: bool | None = None
+    down_encoding: str | None = None
+    fallback_reason: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "requested": self.requested,
+            "effective": self.effective,
+            "executed": self.executed,
+            "resident_bytes": self.resident_bytes,
+            "down_had32": self.down_had32,
+            "down_encoding": self.down_encoding,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+_U32_MAX = 4_294_967_295
+_CONCURRENT_SPEC_COST_GATE_FLOAT_KEYS: tuple[str, ...] = (
+    "plain_ms_per_tok_ema",
+    "spec_ms_per_tok_ema",
+)
+_CONCURRENT_SPEC_COST_GATE_U32_KEYS: tuple[str, ...] = (
+    "plain_samples",
+    "spec_samples",
+    "regression_trips",
+    "cooldown_remaining",
+)
+_CONCURRENT_SPEC_COST_GATE_KEYS: tuple[str, ...] = (
+    *_CONCURRENT_SPEC_COST_GATE_FLOAT_KEYS,
+    *_CONCURRENT_SPEC_COST_GATE_U32_KEYS,
+    "regressed",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ConcurrentSpecCostGateProjection:
+    """Closed typed projection of SI ``concurrent_spec_cost_gate`` diagnostics (Wave-16A)."""
+
+    plain_ms_per_tok_ema: float
+    spec_ms_per_tok_ema: float
+    plain_samples: int
+    spec_samples: int
+    regression_trips: int
+    cooldown_remaining: int
+    regressed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plain_ms_per_tok_ema": self.plain_ms_per_tok_ema,
+            "spec_ms_per_tok_ema": self.spec_ms_per_tok_ema,
+            "plain_samples": self.plain_samples,
+            "spec_samples": self.spec_samples,
+            "regression_trips": self.regression_trips,
+            "cooldown_remaining": self.cooldown_remaining,
+            "regressed": self.regressed,
+        }
+
+
+def _as_nonneg_int(val: object) -> int | None:
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+def _as_finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, int) and val.bit_length() > 1024:
+        return None
+    try:
+        fval = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _as_nonneg_float(val: object) -> float | None:
+    fval = _as_finite_float(val)
+    return fval if fval is not None and fval >= 0.0 else None
+
+
+def _select_backend_diagnostics(
+    document: Mapping[str, object] | None,
+) -> Mapping[str, object] | None:
+    """Prefer default ``backends[].runtime.diagnostics`` over top-level ``runtime.diagnostics`` (Seam 5)."""
+    if not isinstance(document, Mapping):
+        return None
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        diags: list[Mapping[str, object]] = []
+        # Pass 1: an explicit default backend with diagnostics always wins.
+        for entry in backends:
+            if not isinstance(entry, Mapping):
+                continue
+            rt = entry.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            diag = rt.get("diagnostics")
+            if isinstance(diag, Mapping):
+                if entry.get("default") is True:
+                    return diag
+                diags.append(diag)
+        # Pass 2: fall back to first backend carrying planner/Q8/w2 diagnostics, else first valid dict.
+        for diag in diags:
+            if "batch_planner" in diag or "fused_q8_lm_head" in diag or "w2_repack" in diag:
+                return diag
+        if diags:
+            return diags[0]
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        diag = runtime_obj.get("diagnostics")
+        if isinstance(diag, Mapping):
+            return diag
+    direct = document.get("diagnostics")
+    if isinstance(direct, Mapping):
+        return direct
+    return None
+
+
+def parse_dynamic_kv_capacity(
+    document: Mapping[str, object] | None,
+) -> DynamicKvCapacityProjection | None:
+    """Parse closed typed ``residency.dynamic_kv_capacity`` from an SI health document."""
+    if not isinstance(document, Mapping):
+        return None
+    residency = document.get("residency")
+    if not isinstance(residency, Mapping):
+        return None
+    raw = residency.get("dynamic_kv_capacity")
+    if not isinstance(raw, Mapping):
+        return None
+    used = _as_nonneg_int(raw.get("used_blocks", raw.get("used")))
+    total = _as_nonneg_int(raw.get("total_blocks", raw.get("total")))
+    if used is None or total is None:
+        return None
+    deficit_raw = raw.get("deficit_blocks", raw.get("deficit"))
+    deficit = _as_nonneg_int(deficit_raw)
+    if deficit is None:
+        deficit = max(0, used - total)
+    block_size = _as_nonneg_int(raw.get("block_size_tokens"))
+    return DynamicKvCapacityProjection(
+        used_blocks=used,
+        total_blocks=total,
+        deficit_blocks=deficit,
+        block_size_tokens=block_size,
+    )
+
+
+def parse_batch_planner_preemption(
+    document: Mapping[str, object] | None,
+) -> BatchPlannerPreemptionProjection | None:
+    """Parse closed typed ``batch_planner`` preemption metrics (Seam 3 & Seam 5)."""
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        return None
+    raw = diag.get("batch_planner")
+    if not isinstance(raw, Mapping):
+        return None
+    known_keys = (
+        "active_preemptions",
+        "active",
+        "preemption_spills",
+        "spill_count",
+        "spills",
+        "preemption_recomputes",
+        "recompute_count",
+        "recomputes",
+        "last_preemption_recompute_us",
+        "last_recompute_us",
+        "last_preemption_spill_us",
+        "last_spill_us",
+        "last_preemption_used_spill",
+        "last_used_spill",
+        "last_preemption_victim_action",
+        "last_victim_action",
+    )
+    if not any(k in raw for k in known_keys):
+        return None
+    active = _as_nonneg_int(raw.get("active_preemptions", raw.get("active", 0)))
+    spills = _as_nonneg_int(
+        raw.get("preemption_spills", raw.get("spill_count", raw.get("spills", 0)))
+    )
+    recomputes = _as_nonneg_int(
+        raw.get("preemption_recomputes", raw.get("recompute_count", raw.get("recomputes", 0)))
+    )
+    if active is None or spills is None or recomputes is None:
+        return None
+    last_recompute_raw = raw.get("last_preemption_recompute_us", raw.get("last_recompute_us"))
+    last_recompute_us = None if last_recompute_raw is None else _as_nonneg_float(last_recompute_raw)
+    last_spill_raw = raw.get("last_preemption_spill_us", raw.get("last_spill_us"))
+    last_spill_us = None if last_spill_raw is None else _as_nonneg_float(last_spill_raw)
+    last_used_spill_raw = raw.get("last_preemption_used_spill", raw.get("last_used_spill"))
+    last_used_spill = last_used_spill_raw if type(last_used_spill_raw) is bool else None
+    last_action_raw = raw.get("last_preemption_victim_action", raw.get("last_victim_action"))
+    last_victim_action = (
+        scrub_doctor_text(last_action_raw)[:64]
+        if isinstance(last_action_raw, str) and last_action_raw
+        else None
+    )
+    return BatchPlannerPreemptionProjection(
+        active_preemptions=active,
+        spill_count=spills,
+        recompute_count=recomputes,
+        last_recompute_us=last_recompute_us,
+        last_spill_us=last_spill_us,
+        last_used_spill=last_used_spill,
+        last_victim_action=last_victim_action,
+    )
+
+
+_BATCH_PLANNER_ESTIMATOR_KEYS: tuple[str, ...] = (
+    "estimator_total_samples",
+    "estimator_decode_samples",
+    "estimator_mixed_samples",
+    "estimator_last_observed_ms",
+)
+
+
+def parse_batch_planner_estimator(
+    document: Mapping[str, object] | None,
+) -> BatchPlannerEstimatorProjection | None:
+    """Parse closed typed SI Wave-15U ``batch_planner`` cost-estimator metrics."""
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        return None
+    raw = diag.get("batch_planner")
+    if not isinstance(raw, Mapping):
+        return None
+    if not all(key in raw for key in _BATCH_PLANNER_ESTIMATOR_KEYS):
+        return None
+    total_samples = _as_nonneg_safe_int(raw["estimator_total_samples"])
+    decode_samples = _as_nonneg_safe_int(raw["estimator_decode_samples"])
+    mixed_samples = _as_nonneg_safe_int(raw["estimator_mixed_samples"])
+    if total_samples is None or decode_samples is None or mixed_samples is None:
+        return None
+    last_observed_ms = _as_nonneg_float(raw["estimator_last_observed_ms"])
+    if last_observed_ms is None:
+        return None
+    if last_observed_ms == 0.0:
+        last_observed_ms = 0.0
+    return BatchPlannerEstimatorProjection(
+        total_samples=total_samples,
+        decode_samples=decode_samples,
+        mixed_samples=mixed_samples,
+        last_observed_ms=last_observed_ms,
+    )
+
+
+def parse_moe_routing_truncation(
+    document: Mapping[str, object] | None,
+) -> MoeRoutingTruncationProjection | None:
+    """Parse closed typed ``moe_routing`` truncation metadata (Seam 4)."""
+    if not isinstance(document, Mapping):
+        return None
+    candidates: list[object] = [document.get("moe_routing")]
+    diag = _select_backend_diagnostics(document)
+    if diag is not None:
+        candidates.append(diag.get("moe_routing"))
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        for entry in backends:
+            if isinstance(entry, Mapping):
+                candidates.append(entry.get("moe_routing"))
+    raw = next((item for item in candidates if isinstance(item, Mapping)), None)
+    if raw is None:
+        return None
+    schema_raw = raw.get("schema", raw.get("schema_version", ""))
+    schema = scrub_doctor_text(schema_raw)[:128] if isinstance(schema_raw, str) else ""
+    truncated_raw = raw.get("truncated", False)
+    if type(truncated_raw) is not bool:
+        return None
+    omitted_layers = _as_nonneg_int(raw.get("omitted_layers", 0))
+    omitted_experts = _as_nonneg_int(raw.get("omitted_experts", 0))
+    if omitted_layers is None or omitted_experts is None:
+        return None
+    layers_val = raw.get("layers")
+    reported_layers: int | None = None
+    if isinstance(layers_val, list):
+        reported_layers = len(layers_val)
+    else:
+        reported_layers = _as_nonneg_int(raw.get("reported_layers"))
+    return MoeRoutingTruncationProjection(
+        schema=schema,
+        truncated=truncated_raw,
+        omitted_layers=omitted_layers,
+        omitted_experts=omitted_experts,
+        reported_layers=reported_layers,
+    )
+
+
+def _count_json_nodes(obj: object) -> int:
+    if isinstance(obj, Mapping):
+        return 1 + sum(_count_json_nodes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return 1 + sum(_count_json_nodes(v) for v in obj)
+    return 1
+
+
+def project_moe_routing_event(
+    document_or_projection: Mapping[str, object] | MoeRoutingTruncationProjection | None,
+    *,
+    max_nodes: int = _MAX_MOE_ROUTING_EVENT_NODES,
+) -> dict[str, object] | None:
+    """Emit a bounded aggregate ``moe_routing`` event guaranteed <= ``max_nodes`` (Seam 4)."""
+    proj = (
+        document_or_projection
+        if isinstance(document_or_projection, MoeRoutingTruncationProjection)
+        else parse_moe_routing_truncation(document_or_projection)
+    )
+    if proj is None:
+        return None
+    cap = max(8, min(max_nodes, _MAX_MOE_ROUTING_EVENT_NODES))
+    payload: dict[str, object] = {
+        "schema": proj.schema,
+        "truncated": proj.truncated,
+        "omitted_layers": proj.omitted_layers,
+        "omitted_experts": proj.omitted_experts,
+    }
+    if proj.reported_layers is not None:
+        payload["reported_layers"] = proj.reported_layers
+    if _count_json_nodes(payload) > cap:
+        payload = {
+            "schema": proj.schema,
+            "truncated": proj.truncated,
+            "omitted_layers": proj.omitted_layers,
+            "omitted_experts": proj.omitted_experts,
+        }
+    return payload
+
+
+def parse_model_footprints(
+    document: Mapping[str, object] | None,
+) -> tuple[ModelFootprintProjection, ...]:
+    """Parse bounded ``models[].footprint.{ram,vram}`` nonnegative byte counts (Seam 5)."""
+    if not isinstance(document, Mapping):
+        return ()
+    models = document.get("models")
+    if not isinstance(models, list):
+        return ()
+    out: list[ModelFootprintProjection] = []
+    for item in models[:_MAX_MODEL_FOOTPRINTS]:
+        if not isinstance(item, Mapping):
+            continue
+        fp = item.get("footprint")
+        if not isinstance(fp, Mapping):
+            continue
+        raw_id = item.get("id", item.get("model", item.get("name", "")))
+        model_id = scrub_doctor_text(raw_id)[:256] if isinstance(raw_id, str) else ""
+        ram = _as_nonneg_int(fp.get("ram")) if fp.get("ram") is not None else None
+        vram = _as_nonneg_int(fp.get("vram")) if fp.get("vram") is not None else None
+        out.append(ModelFootprintProjection(model_id=model_id, ram_bytes=ram, vram_bytes=vram))
+    return tuple(out)
+
+
+_FUSED_Q8_PER_PATH_KEYS: tuple[str, ...] = (
+    "topk_gumbel_calls",
+    "topk_gumbel_hits",
+    "topk_gumbel_fallbacks",
+    "wave15i_calls",
+    "wave15i_hits",
+    "wave15i_fallbacks",
+)
+
+
+def _select_decode_diagnostics_field(
+    document: Mapping[str, object] | None,
+    field_name: str,
+) -> Mapping[str, object] | None:
+    """Select a diagnostics sub-object across backend, effective-execution, runtime, and direct maps."""
+    if not isinstance(document, Mapping):
+        return None
+    candidates: list[Mapping[str, object]] = []
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        default_diags: list[Mapping[str, object]] = []
+        other_diags: list[Mapping[str, object]] = []
+        for entry in backends:
+            if not isinstance(entry, Mapping):
+                continue
+            rt = entry.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            diag = rt.get("diagnostics")
+            if isinstance(diag, Mapping):
+                if entry.get("default") is True:
+                    default_diags.append(diag)
+                else:
+                    other_diags.append(diag)
+        candidates.extend(default_diags)
+    eff_diag = document.get("effective_execution_diagnostics")
+    if isinstance(eff_diag, Mapping):
+        candidates.append(eff_diag)
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        rt_diag = runtime_obj.get("diagnostics")
+        if isinstance(rt_diag, Mapping):
+            candidates.append(rt_diag)
+    direct = document.get("diagnostics")
+    if isinstance(direct, Mapping):
+        candidates.append(direct)
+    if isinstance(backends, list):
+        candidates.extend(other_diags)
+    for diag in candidates:
+        if field_name in diag:
+            raw = diag.get(field_name)
+            return raw if isinstance(raw, Mapping) else None
+    return None
+
+
+def parse_fused_q8_lm_head(
+    document: Mapping[str, object] | None,
+) -> FusedQ8LmHeadProjection | None:
+    """Parse optional ``fused_q8_lm_head`` diagnostics counters when present (Seam 5 / Wave-15S).
+
+    Accepts SI's native ``"calls"`` key and legacy/alias ``"attempts"``. If both
+    are present and non-null, they must agree as equal non-negative integers.
+    Backwards-compatible with 3-key payloads while also extracting optional
+    ``topk_gumbel_*``, ``wave15i_*``, and ``enabled`` fields when present.
+    """
+    raw = _select_decode_diagnostics_field(document, "fused_q8_lm_head")
+    if raw is None:
+        return None
+    has_calls = "calls" in raw and raw["calls"] is not None
+    has_attempts = "attempts" in raw and raw["attempts"] is not None
+    if has_calls and has_attempts:
+        calls_val = _as_nonneg_int(raw["calls"])
+        attempts_val = _as_nonneg_int(raw["attempts"])
+        if calls_val is None or attempts_val is None or calls_val != attempts_val:
+            return None
+        attempts: int | None = calls_val
+    elif has_calls:
+        attempts = _as_nonneg_int(raw["calls"])
+    elif has_attempts:
+        attempts = _as_nonneg_int(raw["attempts"])
+    else:
+        attempts = 0
+    hits = _as_nonneg_int(raw.get("hits", 0))
+    fallbacks = _as_nonneg_int(raw.get("fallbacks", 0))
+    if attempts is None or hits is None or fallbacks is None:
+        return None
+    per_path_values: dict[str, int | None] = {}
+    for key in _FUSED_Q8_PER_PATH_KEYS:
+        val_raw = raw.get(key)
+        if val_raw is None:
+            per_path_values[key] = None
+        else:
+            parsed = _as_nonneg_int(val_raw)
+            if parsed is None:
+                return None
+            per_path_values[key] = parsed
+    has_per_path = all(per_path_values[key] is not None for key in _FUSED_Q8_PER_PATH_KEYS)
+    per_path: dict[str, int] = {
+        key: (per_path_values[key] if has_per_path and per_path_values[key] is not None else 0)
+        for key in _FUSED_Q8_PER_PATH_KEYS
+    }
+    enabled_raw = raw.get("enabled")
+    enabled: bool | None
+    if enabled_raw is None:
+        enabled = None
+    elif type(enabled_raw) is bool:
+        enabled = enabled_raw
+    else:
+        return None
+    return FusedQ8LmHeadProjection(
+        attempts=attempts,
+        hits=hits,
+        fallbacks=fallbacks,
+        topk_gumbel_calls=per_path["topk_gumbel_calls"],
+        topk_gumbel_hits=per_path["topk_gumbel_hits"],
+        topk_gumbel_fallbacks=per_path["topk_gumbel_fallbacks"],
+        wave15i_calls=per_path["wave15i_calls"],
+        wave15i_hits=per_path["wave15i_hits"],
+        wave15i_fallbacks=per_path["wave15i_fallbacks"],
+        has_per_path_breakdown=has_per_path,
+        enabled=enabled,
+    )
+
+
+def parse_tree_draft_verify(
+    document: Mapping[str, object] | None,
+) -> TreeDraftVerifyProjection | None:
+    """Parse optional SI ``tree_draft_verify`` diagnostics counters (Wave-15S).
+
+    Requires all 5 keys to be explicitly present as non-negative ``int`` values.
+    """
+    raw = _select_decode_diagnostics_field(document, "tree_draft_verify")
+    if raw is None:
+        return None
+    required_keys = (
+        "calls",
+        "invalid_fallbacks",
+        "accepted_draws",
+        "resampled_draws",
+        "total_attempts",
+    )
+    if not all(key in raw for key in required_keys):
+        return None
+    calls = _as_nonneg_int(raw["calls"])
+    invalid_fallbacks = _as_nonneg_int(raw["invalid_fallbacks"])
+    accepted_draws = _as_nonneg_int(raw["accepted_draws"])
+    resampled_draws = _as_nonneg_int(raw["resampled_draws"])
+    total_attempts = _as_nonneg_int(raw["total_attempts"])
+    if (
+        calls is None
+        or invalid_fallbacks is None
+        or accepted_draws is None
+        or resampled_draws is None
+        or total_attempts is None
+    ):
+        return None
+    return TreeDraftVerifyProjection(
+        calls=calls,
+        invalid_fallbacks=invalid_fallbacks,
+        accepted_draws=accepted_draws,
+        resampled_draws=resampled_draws,
+        total_attempts=total_attempts,
+    )
+
+
+_PREFIX_COALESCER_BASE_KEYS: tuple[str, ...] = (
+    "coalesced_groups",
+    "coalesced_followers",
+    "coalesced_tokens_saved",
+    "coalesce_fallbacks_timeout",
+    "coalesce_fallbacks_producer_failed",
+    "coalescer_active_groups",
+)
+_PREFIX_COALESCER_ROLE_KEYS: tuple[str, ...] = (
+    "active_slots",
+    "producer_slots",
+    "held_follower_slots",
+)
+
+
+def _as_nonneg_safe_int(val: object) -> int | None:
+    if type(val) is int and 0 <= val <= _JS_SAFE_INT_MAX:
+        return val
+    return None
+
+
+def _scrub_bounded_model_id(raw_id: str, *, limit: int = 128) -> str:
+    cleaned = scrub_doctor_text(raw_id)
+    ascii_only = "".join(ch for ch in cleaned if 32 <= ord(ch) <= 126)
+    return ascii_only.strip()[:limit]
+
+
+def parse_prefix_coalescer(
+    document: Mapping[str, object] | None,
+) -> PrefixCoalescerProjection | None:
+    """Parse optional SI ``prefix_coalescer`` diagnostics counters (Wave-15T).
+
+    Supports both Wave-15T 9-key payloads (with ``active_slots``,
+    ``producer_slots``, ``held_follower_slots``) and legacy 6-key/7-key
+    payloads without role breakdown. Tolerates relaxed-atomic in-flight reads
+    (no cross-counter equality enforced).
+    """
+    raw = _select_decode_diagnostics_field(document, "prefix_coalescer")
+    if raw is None:
+        return None
+    if not all(key in raw for key in _PREFIX_COALESCER_BASE_KEYS):
+        return None
+    base_vals: dict[str, int] = {}
+    for key in _PREFIX_COALESCER_BASE_KEYS:
+        parsed = _as_nonneg_safe_int(raw[key])
+        if parsed is None:
+            return None
+        base_vals[key] = parsed
+    has_active = "active_slots" in raw
+    has_producer = "producer_slots" in raw
+    has_follower = "held_follower_slots" in raw
+    has_role = has_producer or has_follower
+    if has_role and not (has_active and has_producer and has_follower):
+        return None
+    role_parsed: dict[str, int | None] = {}
+    for key in _PREFIX_COALESCER_ROLE_KEYS:
+        if key not in raw:
+            role_parsed[key] = None
+        else:
+            parsed = _as_nonneg_safe_int(raw[key])
+            if parsed is None:
+                return None
+            role_parsed[key] = parsed
+    return PrefixCoalescerProjection(
+        coalesced_groups=base_vals["coalesced_groups"],
+        coalesced_followers=base_vals["coalesced_followers"],
+        coalesced_tokens_saved=base_vals["coalesced_tokens_saved"],
+        coalesce_fallbacks_timeout=base_vals["coalesce_fallbacks_timeout"],
+        coalesce_fallbacks_producer_failed=base_vals["coalesce_fallbacks_producer_failed"],
+        coalescer_active_groups=base_vals["coalescer_active_groups"],
+        active_slots=(role_parsed["active_slots"] or 0) if has_role else 0,
+        producer_slots=(role_parsed["producer_slots"] or 0) if has_role else 0,
+        held_follower_slots=(role_parsed["held_follower_slots"] or 0) if has_role else 0,
+        has_role_breakdown=has_role,
+    )
+
+
+def parse_cplm_q8_projection_bytes(
+    document: Mapping[str, object] | None,
+) -> int | None:
+    """Parse validated non-negative safe int ``cplm.q8_projection_bytes`` when present."""
+    raw = _select_decode_diagnostics_field(document, "cplm")
+    if raw is None or "q8_projection_bytes" not in raw:
+        return None
+    return _as_nonneg_safe_int(raw.get("q8_projection_bytes"))
+
+
+def parse_cplm_max_pointer_key_bytes(
+    document: Mapping[str, object] | None,
+) -> int | None:
+    """Parse validated non-negative safe int ``cplm.max_pointer_key_bytes`` when present."""
+    raw = _select_decode_diagnostics_field(document, "cplm")
+    if raw is None or "max_pointer_key_bytes" not in raw:
+        return None
+    return _as_nonneg_safe_int(raw.get("max_pointer_key_bytes"))
+
+
+def parse_cplm_resident_payload_bytes(
+    document: Mapping[str, object] | None,
+) -> int | None:
+    """Parse validated non-negative safe int ``cplm.resident_payload_bytes`` when present."""
+    raw = _select_decode_diagnostics_field(document, "cplm")
+    if raw is None or "resident_payload_bytes" not in raw:
+        return None
+    return _as_nonneg_safe_int(raw.get("resident_payload_bytes"))
+
+
+def parse_fused_q4_cpu_moe_swiglu(
+    document: Mapping[str, object] | None,
+) -> FusedQ4CpuMoeProjection | None:
+    """Parse optional SI ``fused_q4_cpu_moe_swiglu`` diagnostics safely (Wave-15W)."""
+    raw = _select_decode_diagnostics_field(document, "fused_q4_cpu_moe_swiglu")
+    if raw is None:
+        return None
+    requested_raw = raw.get("requested")
+    effective_raw = raw.get("effective")
+    if not isinstance(requested_raw, bool) or not isinstance(effective_raw, bool):
+        return None
+    executed = _as_nonneg_safe_int(raw.get("executed"))
+    if executed is None:
+        return None
+    if "resident_bytes" in raw:
+        resident_bytes = _as_nonneg_safe_int(raw.get("resident_bytes"))
+        if resident_bytes is None:
+            return None
+    else:
+        resident_bytes = 0
+    down_had32: bool | None = None
+    if "down_had32" in raw:
+        down_had32_raw = raw.get("down_had32")
+        if down_had32_raw is None:
+            down_had32 = None
+        elif isinstance(down_had32_raw, bool):
+            down_had32 = down_had32_raw
+        else:
+            return None
+    down_enc_raw = raw.get("down_encoding")
+    down_encoding = scrub_doctor_text(down_enc_raw)[:32] if isinstance(down_enc_raw, str) else None
+    reason_raw = raw.get("fallback_reason")
+    fallback_reason = scrub_doctor_text(reason_raw)[:128] if isinstance(reason_raw, str) else ""
+    return FusedQ4CpuMoeProjection(
+        requested=requested_raw,
+        effective=effective_raw,
+        executed=executed,
+        resident_bytes=resident_bytes,
+        down_had32=down_had32,
+        down_encoding=down_encoding,
+        fallback_reason=fallback_reason,
+    )
+
+
+def _as_u32_int(val: object) -> int | None:
+    if type(val) is int and 0 <= val <= _U32_MAX:
+        return val
+    return None
+
+
+def parse_concurrent_spec_cost_gate(
+    document: Mapping[str, object] | None,
+) -> ConcurrentSpecCostGateProjection | None:
+    """Parse closed typed SI ``concurrent_spec_cost_gate`` diagnostics (Wave-16A)."""
+    raw = _select_decode_diagnostics_field(document, "concurrent_spec_cost_gate")
+    if raw is None or not all(key in raw for key in _CONCURRENT_SPEC_COST_GATE_KEYS):
+        return None
+    plain_ema = _as_nonneg_float(raw["plain_ms_per_tok_ema"])
+    spec_ema = _as_nonneg_float(raw["spec_ms_per_tok_ema"])
+    if plain_ema is None or spec_ema is None:
+        return None
+    if plain_ema == 0.0:
+        plain_ema = 0.0
+    if spec_ema == 0.0:
+        spec_ema = 0.0
+    plain_samples = _as_u32_int(raw["plain_samples"])
+    spec_samples = _as_u32_int(raw["spec_samples"])
+    regression_trips = _as_u32_int(raw["regression_trips"])
+    cooldown_remaining = _as_u32_int(raw["cooldown_remaining"])
+    if (
+        plain_samples is None
+        or spec_samples is None
+        or regression_trips is None
+        or cooldown_remaining is None
+    ):
+        return None
+    regressed_raw = raw["regressed"]
+    if type(regressed_raw) is not bool:
+        return None
+    return ConcurrentSpecCostGateProjection(
+        plain_ms_per_tok_ema=plain_ema,
+        spec_ms_per_tok_ema=spec_ema,
+        plain_samples=plain_samples,
+        spec_samples=spec_samples,
+        regression_trips=regression_trips,
+        cooldown_remaining=cooldown_remaining,
+        regressed=regressed_raw,
+    )
+
+
+class _NoRedirectHealthHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+def fetch_loopback_json_health(
+    base_url: str,
+    *,
+    timeout_seconds: float = 2.0,
+    max_bytes: int = 262_144,
+) -> tuple[str, Mapping[str, object] | None]:
+    """Fetch ``GET <origin>/v1/sonder/health`` strictly from literal loopback HTTP.
+
+    Disables ambient HTTP proxies and redirects. Returns
+    ``(status, document_or_none)`` where ``status`` is one of ``"ok"``,
+    ``"refused_non_loopback"``, ``"unreachable"``, or ``"malformed_health"``.
+    """
+    stripped = base_url.strip()
+    if not stripped:
+        return "refused_non_loopback", None
+    try:
+        parts = urlsplit(stripped)
+        port = parts.port
+    except ValueError:
+        return "refused_non_loopback", None
+    if (
+        parts.scheme != "http"
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or parts.path not in ("", "/")
+        or parts.hostname is None
+        or port is None
+    ):
+        return "refused_non_loopback", None
+    raw_host = parts.hostname.lower()
+    if raw_host == "127.0.0.1":
+        safe_host = "127.0.0.1"
+    elif raw_host == "::1":
+        safe_host = "[::1]"
+    elif raw_host == "localhost":
+        safe_host = "localhost"
+    else:
+        return "refused_non_loopback", None
+    safe_port = int(port)
+    if not 1 <= safe_port <= 65535:
+        return "refused_non_loopback", None
+    raw_timeout = 2.0
+    if not isinstance(timeout_seconds, bool) and isinstance(timeout_seconds, (int, float)):
+        cand_timeout = float(timeout_seconds)
+        if math.isfinite(cand_timeout):
+            raw_timeout = cand_timeout
+    bounded_timeout = max(0.1, min(raw_timeout, 10.0))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHealthHandler(),
+    )
+    req = urllib.request.Request(
+        f"http://{safe_host}:{safe_port}/v1/sonder/health",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=bounded_timeout) as resp:
+            raw_bytes = resp.read(max_bytes + 1)
+    except (OSError, urllib.error.URLError, http.client.HTTPException, TimeoutError):
+        return "unreachable", None
+    if len(raw_bytes) > max_bytes:
+        return "malformed_health", None
+    try:
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=lambda _c: (_ for _ in ()).throw(
+                ValueError("non-standard JSON constant")
+            ),
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return "malformed_health", None
+    if not isinstance(parsed, Mapping):
+        return "malformed_health", None
+    return "ok", parsed
+
+
+def summarize_decode_telemetry(
+    document: Mapping[str, object] | None,
+    *,
+    source: str = "unavailable",
+    snapshot: HealthSnapshot | None = None,
+) -> dict[str, Any]:
+    """Normalize SI decode, coalescer, CPLM, and HealthSnapshot telemetry without probing."""
+    eff_snap: HealthSnapshot | None = snapshot
+    eff_doc: Mapping[str, object] | None = document
+    if eff_snap is None and eff_doc is not None:
+        eff_snap = HealthSnapshot(
+            base_url="",
+            state="ready",
+            detail="",
+            checked_at=datetime.now(timezone.utc),
+            checked_monotonic=0.0,
+            document=eff_doc,
+        )
+    elif eff_snap is not None and eff_doc is None:
+        eff_doc = eff_snap.document
+
+    q8 = parse_fused_q8_lm_head(eff_doc)
+    tree = parse_tree_draft_verify(eff_doc)
+    coalescer = parse_prefix_coalescer(eff_doc)
+    cplm_q8_bytes = parse_cplm_q8_projection_bytes(eff_doc)
+    cplm_ptr_bytes = parse_cplm_max_pointer_key_bytes(eff_doc)
+    cplm_res_bytes = parse_cplm_resident_payload_bytes(eff_doc)
+
+    bp_proj = eff_snap.batch_planner_preemption if eff_snap is not None else None
+    est_proj = eff_snap.batch_planner_estimator if eff_snap is not None else None
+    q4_moe_proj = eff_snap.fused_q4_cpu_moe_swiglu if eff_snap is not None else None
+    spec_gate_proj = eff_snap.concurrent_spec_cost_gate if eff_snap is not None else None
+    prefix_checkpoint_malformed = (
+        bool(eff_snap.prefix_checkpoint_malformed) if eff_snap is not None else False
+    )
+    moe_proj = eff_snap.moe_routing_truncation if eff_snap is not None else None
+    raw_footprints = eff_snap.model_footprints if eff_snap is not None else ()
+
+    q8_payload: dict[str, Any] | None = None
+    if q8 is not None:
+        q8_payload = {
+            "calls": q8.attempts,
+            "hits": q8.hits,
+            "fallbacks": q8.fallbacks,
+            "topk_gumbel_calls": q8.topk_gumbel_calls,
+            "topk_gumbel_hits": q8.topk_gumbel_hits,
+            "topk_gumbel_fallbacks": q8.topk_gumbel_fallbacks,
+            "wave15i_calls": q8.wave15i_calls,
+            "wave15i_hits": q8.wave15i_hits,
+            "wave15i_fallbacks": q8.wave15i_fallbacks,
+            "has_per_path_breakdown": q8.has_per_path_breakdown,
+        }
+        if q8.enabled is not None:
+            q8_payload["enabled"] = q8.enabled
+
+    bp_payload: dict[str, object] | None = None
+    if bp_proj is not None:
+        bp_payload = bp_proj.to_dict()
+        victim = bp_payload.get("last_victim_action")
+        if isinstance(victim, str):
+            bp_payload["last_victim_action"] = scrub_doctor_text(victim)[:64]
+
+    moe_payload: dict[str, object] | None = None
+    if moe_proj is not None:
+        moe_payload = moe_proj.to_dict()
+        schema_val = moe_payload.get("schema")
+        if isinstance(schema_val, str):
+            moe_payload["schema"] = scrub_doctor_text(schema_val)[:128]
+
+    footprints_payload: list[dict[str, object]] = [
+        {
+            "model_id": _scrub_bounded_model_id(fp.model_id),
+            "ram_bytes": fp.ram_bytes,
+            "vram_bytes": fp.vram_bytes,
+        }
+        for fp in raw_footprints[:_MAX_MODEL_FOOTPRINTS]
+    ]
+
+    available = bool(
+        q8_payload is not None
+        or tree is not None
+        or coalescer is not None
+        or cplm_q8_bytes is not None
+        or cplm_ptr_bytes is not None
+        or cplm_res_bytes is not None
+        or q4_moe_proj is not None
+        or spec_gate_proj is not None
+        or bp_payload is not None
+        or est_proj is not None
+        or prefix_checkpoint_malformed
+        or moe_payload is not None
+        or footprints_payload
+    )
+    return {
+        "available": available,
+        "source": source,
+        "fused_q8_lm_head": q8_payload,
+        "tree_draft_verify": tree.to_dict() if tree is not None else None,
+        "prefix_coalescer": coalescer.to_dict() if coalescer is not None else None,
+        "cplm_q8_projection_bytes": cplm_q8_bytes,
+        "cplm_max_pointer_key_bytes": cplm_ptr_bytes,
+        "cplm_resident_payload_bytes": cplm_res_bytes,
+        "fused_q4_cpu_moe_swiglu": q4_moe_proj.to_dict() if q4_moe_proj is not None else None,
+        "concurrent_spec_cost_gate": spec_gate_proj.to_dict() if spec_gate_proj is not None else None,
+        "batch_planner_preemption": bp_payload,
+        "batch_planner_estimator": est_proj.to_dict() if est_proj is not None else None,
+        "prefix_checkpoint_malformed": prefix_checkpoint_malformed,
+        "moe_routing_truncation": moe_payload,
+        "model_footprints": footprints_payload,
+    }
+
+
+_U64_MAX = (1 << 64) - 1
+_JS_SAFE_INT_MAX = (1 << 53) - 1
+_PREFIX_CHECKPOINT_COUNTERS: tuple[str, ...] = (
+    "prefix_checkpoint.checkpoints_planned",
+    "prefix_checkpoint.checkpoints_captured",
+    "prefix_checkpoint.captured_bytes",
+    "prefix_checkpoint.slot_hits",
+    "prefix_checkpoint.host_hits",
+    "prefix_checkpoint.misses",
+    "prefix_checkpoint.restored_tokens",
+    "prefix_checkpoint.host_puts",
+    "prefix_checkpoint.host_evictions",
+    "prefix_checkpoint.host_rejected",
+    "prefix_checkpoint.host_bytes",
+    "prefix_checkpoint.host_entries",
+)
+_PREFIX_CHECKPOINT_KEY_SET = frozenset(_PREFIX_CHECKPOINT_COUNTERS)
+_CANONICAL_DECIMAL_RE = re.compile(r"^(?:0|[1-9][0-9]{0,19})\Z")
+_KV_ROTATION_VERDICTS = frozenset({"supported", "unsupported", "unknown"})
+_KV_ROTATION_REASONS = frozenset({
+    "supported",
+    "model_attn_rot_unknown",
+    "disabled_by_env:LLAMA_ATTN_ROT_DISABLE",
+    "model_attn_rot_disabled",
+    "missing_architecture",
+    "non_attention_kv_architecture",
+    "zero_head_count",
+    "head_metadata_inconclusive",
+    "heterogeneous_head_count",
+    "invalid_embedding_head_ratio",
+    "head_dim_not_multiple_of_64",
+    "swa_head_dim_not_multiple_of_64",
+    "metadata_unavailable",
+})
+
+
+def _parse_u64_safe(val: object) -> int | str | None:
+    """Accept uint64 int or canonical decimal string; emit str above 2**53-1."""
+    if isinstance(val, bool):
+        return None
+    if type(val) is int:
+        if 0 <= val <= _U64_MAX:
+            return str(val) if val > _JS_SAFE_INT_MAX else val
+        return None
+    if isinstance(val, str) and _CANONICAL_DECIMAL_RE.fullmatch(val):
+        parsed = int(val)
+        if 0 <= parsed <= _U64_MAX:
+            return str(parsed) if parsed > _JS_SAFE_INT_MAX else parsed
+    return None
+
+
+@dataclass(frozen=True)
+class PrefixCheckpointEventProjection:
+    """Versioned, schema-validated projection of SI ``last_prefix_checkpoint_event`` (Seam 4)."""
+
+    schema_version: str
+    tokens: int
+    elapsed_ms: float
+    fields: Mapping[str, int | str]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "tokens": self.tokens,
+            "elapsed_ms": self.elapsed_ms,
+            "fields": dict(self.fields),
+        }
+
+
+@dataclass(frozen=True)
+class KvRotationProjection:
+    """Closed projection of SI ``kv_rotation`` verdict and bounded reason (Seam 4)."""
+
+    supported: bool
+    verdict: str
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "supported": self.supported,
+            "verdict": self.verdict,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class W2RepackProjection:
+    """Closed projection of SI ``w2_repack`` CCD1/W2 repack counters."""
+
+    calls: int
+    pq2_groups: int
+    q4_groups: int
+    groups: int
+    ccd1_pinned: bool
+    last_elapsed_us: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "calls": self.calls,
+            "pq2_groups": self.pq2_groups,
+            "q4_groups": self.q4_groups,
+            "groups": self.groups,
+            "ccd1_pinned": self.ccd1_pinned,
+            "last_elapsed_us": self.last_elapsed_us,
+        }
+
+
+_I63_MAX = (1 << 63) - 1
+_W2_REPACK_KEYS = frozenset({
+    "calls",
+    "pq2_groups",
+    "q4_groups",
+    "groups",
+    "ccd1_pinned",
+    "last_elapsed_us",
+    "elapsed_us",
+})
+
+
+def _parse_w2_int(val: object) -> int | None:
+    if type(val) is int and 0 <= val <= _I63_MAX:
+        return val
+    return None
+
+
+def parse_w2_repack_diagnostics(
+    document: Mapping[str, object] | None,
+) -> W2RepackProjection | None:
+    """Parse SI ``w2_repack`` from ``backends[].runtime.diagnostics`` or top-level.
+
+    Distinguishes ``calls == 0`` from absent/malformed (``None``). Rejects
+    unknown keys, non-bool ``ccd1_pinned``, booleans/negatives/oversized
+    integers (>= 2**63), and inconsistent ``groups`` vs ``pq2_groups + q4_groups``.
+    """
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        diag = _extract_diagnostics_map(document)
+    if diag is None or "w2_repack" not in diag:
+        return None
+    raw = diag.get("w2_repack")
+    if not isinstance(raw, Mapping):
+        return None
+    if not set(raw.keys()).issubset(_W2_REPACK_KEYS):
+        return None
+    calls = _parse_w2_int(raw.get("calls"))
+    if calls is None:
+        return None
+    has_pq2 = "pq2_groups" in raw and raw["pq2_groups"] is not None
+    has_q4 = "q4_groups" in raw and raw["q4_groups"] is not None
+    has_groups = "groups" in raw and raw["groups"] is not None
+    if has_pq2 != has_q4:
+        return None
+    if has_pq2 and has_q4:
+        pq2_groups = _parse_w2_int(raw.get("pq2_groups"))
+        q4_groups = _parse_w2_int(raw.get("q4_groups"))
+        if pq2_groups is None or q4_groups is None:
+            return None
+        total_sum = pq2_groups + q4_groups
+        if total_sum > _I63_MAX:
+            return None
+        if has_groups:
+            groups_val = _parse_w2_int(raw.get("groups"))
+            if groups_val is None or groups_val != total_sum:
+                return None
+            groups = groups_val
+        else:
+            groups = total_sum
+    elif has_groups:
+        groups_val = _parse_w2_int(raw.get("groups"))
+        if groups_val is None:
+            return None
+        pq2_groups = 0
+        q4_groups = 0
+        groups = groups_val
+    else:
+        return None
+    ccd1_raw = raw.get("ccd1_pinned")
+    if type(ccd1_raw) is not bool:
+        return None
+    ccd1_pinned = ccd1_raw
+    has_last = "last_elapsed_us" in raw and raw["last_elapsed_us"] is not None
+    has_alias = "elapsed_us" in raw and raw["elapsed_us"] is not None
+    if has_last and has_alias:
+        last_val = _parse_w2_int(raw.get("last_elapsed_us"))
+        alias_val = _parse_w2_int(raw.get("elapsed_us"))
+        if last_val is None or alias_val is None or last_val != alias_val:
+            return None
+        last_elapsed_us = last_val
+    elif has_last:
+        last_val = _parse_w2_int(raw.get("last_elapsed_us"))
+        if last_val is None:
+            return None
+        last_elapsed_us = last_val
+    elif has_alias:
+        alias_val = _parse_w2_int(raw.get("elapsed_us"))
+        if alias_val is None:
+            return None
+        last_elapsed_us = alias_val
+    else:
+        last_elapsed_us = 0
+    return W2RepackProjection(
+        calls=calls,
+        pq2_groups=pq2_groups,
+        q4_groups=q4_groups,
+        groups=groups,
+        ccd1_pinned=ccd1_pinned,
+        last_elapsed_us=last_elapsed_us,
+    )
+
+
+_LAZY_TREE2_REQUIRED_KEYS = frozenset({
+    "calls",
+    "ordinary_b1",
+    "root_b2",
+    "preview_evals",
+    "fallback_uncalibrated",
+})
+_LAZY_TREE2_ALLOWED_KEYS = _LAZY_TREE2_REQUIRED_KEYS | frozenset({"greedy_fixed_b3_plus"})
+_TREE2_LAZY_SCHEMA = "cplm_tree2_lazy_pregate_v1"
+_HEX64_LOWER = frozenset("0123456789abcdef")
+
+
+def _parse_lazy_tree2_counters(raw_obj: object) -> dict[str, int] | None:
+    if not isinstance(raw_obj, Mapping):
+        return None
+    keys = set(raw_obj.keys())
+    if not keys.issubset(_LAZY_TREE2_ALLOWED_KEYS) or not _LAZY_TREE2_REQUIRED_KEYS.issubset(keys):
+        return None
+    out: dict[str, int] = {}
+    for key in _LAZY_TREE2_REQUIRED_KEYS:
+        val = _parse_w2_int(raw_obj.get(key))
+        if val is None:
+            return None
+        out[key] = val
+    if "greedy_fixed_b3_plus" in raw_obj:
+        val_b3 = _parse_w2_int(raw_obj.get("greedy_fixed_b3_plus"))
+        if val_b3 is None:
+            return None
+        out["greedy_fixed_b3_plus"] = val_b3
+    else:
+        out["greedy_fixed_b3_plus"] = 0
+    total = (
+        out["ordinary_b1"]
+        + out["root_b2"]
+        + out["preview_evals"]
+        + out["greedy_fixed_b3_plus"]
+        + out["fallback_uncalibrated"]
+    )
+    if total > _I63_MAX or out["calls"] != total:
+        return None
+    return {
+        "calls": out["calls"],
+        "ordinary_b1": out["ordinary_b1"],
+        "root_b2": out["root_b2"],
+        "preview_evals": out["preview_evals"],
+        "greedy_fixed_b3_plus": out["greedy_fixed_b3_plus"],
+        "fallback_uncalibrated": out["fallback_uncalibrated"],
+    }
+
+
+def parse_cplm_diagnostics(
+    document: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Parse closed non-generating SI ``cplm`` status fields when present."""
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        diag = _extract_diagnostics_map(document)
+    if diag is None or "cplm" not in diag:
+        return None
+    raw = diag.get("cplm")
+    if not isinstance(raw, Mapping):
+        return None
+
+    def _opt_str(key: str) -> str | None:
+        val = raw.get(key)
+        if isinstance(val, str) and 1 <= len(val) <= 96 and val.isascii():
+            return val
+        return None
+
+    def _opt_bool(key: str) -> bool | None:
+        val = raw.get(key)
+        return val if type(val) is bool else None
+
+    lazy_schema_raw = raw.get("tree2_lazy_schema")
+    lazy_schema = (
+        lazy_schema_raw
+        if isinstance(lazy_schema_raw, str)
+        and 1 <= len(lazy_schema_raw) <= 96
+        and lazy_schema_raw.isascii()
+        and lazy_schema_raw == _TREE2_LAZY_SCHEMA
+        else None
+    )
+    lazy_sha_raw = raw.get("tree2_lazy_sha256")
+    lazy_sha = (
+        lazy_sha_raw
+        if isinstance(lazy_sha_raw, str)
+        and len(lazy_sha_raw) == 64
+        and _HEX64_LOWER.issuperset(lazy_sha_raw)
+        else None
+    )
+    lazy_src = raw.get("lazy_tree2") if "lazy_tree2" in raw else diag.get("lazy_tree2")
+    lazy_counters = _parse_lazy_tree2_counters(lazy_src) if lazy_src is not None else None
+
+    return {
+        "tree2_budget_active": _opt_bool("tree2_budget_active"),
+        "tree2_budget_schema": _opt_str("tree2_budget_schema"),
+        "tree2_draft_active": _opt_bool("tree2_draft_active"),
+        "richgate_schema": _opt_str("richgate_schema"),
+        "tree2_lazy_active": _opt_bool("tree2_lazy_active"),
+        "tree2_lazy_schema": lazy_schema,
+        "tree2_lazy_sha256": lazy_sha,
+        "lazy_tree2": lazy_counters,
+    }
+
+
+@dataclass(frozen=True)
+class SpeculativeDistributionProjection:
+    """Closed projection of SI ``speculative_distribution`` verifier metrics (Seam 6)."""
+
+    verifier_mode: str
+    sample_count: int
+    window_capacity: int
+    mean_expected_acceptance: float
+    mean_tv_distance: float
+    observed_accept_rate: float
+    finite: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "verifier_mode": self.verifier_mode,
+            "sample_count": self.sample_count,
+            "window_capacity": self.window_capacity,
+            "mean_expected_acceptance": self.mean_expected_acceptance,
+            "mean_tv_distance": self.mean_tv_distance,
+            "observed_accept_rate": self.observed_accept_rate,
+            "finite": self.finite,
+        }
+
+
+def _extract_diagnostics_map(document: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if not isinstance(document, Mapping):
+        return None
+    direct = document.get("diagnostics")
+    if isinstance(direct, Mapping):
+        return direct
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        nested = runtime_obj.get("diagnostics")
+        if isinstance(nested, Mapping):
+            return nested
+    # Fall back to the selected backend's diagnostics map (full SI /health shape).
+    return _select_backend_diagnostics(document)
+
+
+def parse_speculative_distribution(
+    document: Mapping[str, object] | None,
+) -> SpeculativeDistributionProjection | None:
+    """Parse SI ``speculative_distribution`` from ``backends[].runtime.diagnostics`` or top-level.
+
+    Returns ``None`` when absent or malformed; preserves measured ``0.0`` values.
+    """
+    diag = _select_backend_diagnostics(document)
+    if diag is None or "speculative_distribution" not in diag:
+        return None
+    raw = diag.get("speculative_distribution")
+    if not isinstance(raw, Mapping):
+        return None
+    mode_raw = raw.get("verifier_mode")
+    if not isinstance(mode_raw, str) or not mode_raw or len(mode_raw) > 64:
+        return None
+    sample_count = _as_nonneg_int(raw.get("sample_count"))
+    window_capacity = _as_nonneg_int(raw.get("window_capacity"))
+    mean_exp = _as_nonneg_float(raw.get("mean_expected_acceptance"))
+    mean_tv = _as_nonneg_float(raw.get("mean_tv_distance"))
+    obs_acc = _as_nonneg_float(raw.get("observed_accept_rate"))
+    if (
+        sample_count is None
+        or window_capacity is None
+        or mean_exp is None
+        or mean_tv is None
+        or obs_acc is None
+    ):
+        return None
+    finite_raw = raw.get("finite")
+    if finite_raw is None:
+        finite = True
+    elif type(finite_raw) is bool:
+        finite = finite_raw
+    else:
+        return None
+    return SpeculativeDistributionProjection(
+        verifier_mode=mode_raw,
+        sample_count=sample_count,
+        window_capacity=window_capacity,
+        mean_expected_acceptance=mean_exp,
+        mean_tv_distance=mean_tv,
+        observed_accept_rate=obs_acc,
+        finite=finite,
+    )
+
+
+def parse_last_prefix_checkpoint_event(
+    document: Mapping[str, object] | None,
+) -> tuple[PrefixCheckpointEventProjection | None, bool]:
+    """Parse ``last_prefix_checkpoint_event`` returning ``(projection, malformed_flag)``."""
+    diag = _extract_diagnostics_map(document)
+    if diag is None or "last_prefix_checkpoint_event" not in diag:
+        return None, False
+    raw = diag.get("last_prefix_checkpoint_event")
+    if raw is None:
+        return None, False
+    if not isinstance(raw, Mapping):
+        return None, True
+    tokens = _as_nonneg_int(raw.get("tokens"))
+    elapsed_ms = _as_nonneg_float(raw.get("elapsed_ms"))
+    raw_fields = raw.get("fields")
+    if tokens is None or elapsed_ms is None or not isinstance(raw_fields, Mapping):
+        return None, True
+    if set(raw_fields.keys()) != _PREFIX_CHECKPOINT_KEY_SET:
+        return None, True
+    clean_fields: dict[str, int | str] = {}
+    for key in _PREFIX_CHECKPOINT_COUNTERS:
+        safe_val = _parse_u64_safe(raw_fields.get(key))
+        if safe_val is None:
+            return None, True
+        clean_fields[key] = safe_val
+    return (
+        PrefixCheckpointEventProjection(
+            schema_version="sonder.si.prefix_checkpoint_event/1",
+            tokens=tokens,
+            elapsed_ms=elapsed_ms,
+            fields=clean_fields,
+        ),
+        False,
+    )
+
+
+def parse_kv_rotation(
+    document: Mapping[str, object] | None,
+) -> KvRotationProjection | None:
+    """Parse closed ``kv_rotation`` verdict and bounded reason from an SI health document."""
+    diag = _extract_diagnostics_map(document)
+    if diag is None:
+        return None
+    raw = diag.get("kv_rotation")
+    if not isinstance(raw, Mapping):
+        return None
+    verdict_raw = raw.get("verdict", raw.get("support"))
+    if isinstance(verdict_raw, str):
+        verdict = verdict_raw.strip().lower()
+    else:
+        return None
+    if verdict not in _KV_ROTATION_VERDICTS:
+        return None
+    supported_raw = raw.get("supported")
+    if supported_raw is not None:
+        if type(supported_raw) is not bool:
+            return None
+        supported = supported_raw
+        if supported != (verdict == "supported"):
+            return None
+    else:
+        supported = verdict == "supported"
+    reason_raw = raw.get("reason")
+    if not isinstance(reason_raw, str) or reason_raw not in _KV_ROTATION_REASONS:
+        return None
+    return KvRotationProjection(
+        supported=supported,
+        verdict=verdict,
+        reason=reason_raw,
+    )
 
 
 @dataclass(frozen=True)
@@ -1836,6 +3727,68 @@ class HealthSnapshot:
     @property
     def api_version(self) -> object:
         return None if self.document is None else self.document.get("api_version")
+
+    @property
+    def dynamic_kv_capacity(self) -> DynamicKvCapacityProjection | None:
+        return parse_dynamic_kv_capacity(self.document)
+
+    @property
+    def batch_planner_preemption(self) -> BatchPlannerPreemptionProjection | None:
+        return parse_batch_planner_preemption(self.document)
+
+    @property
+    def batch_planner_estimator(self) -> BatchPlannerEstimatorProjection | None:
+        return parse_batch_planner_estimator(self.document)
+
+    @property
+    def last_prefix_checkpoint_event(self) -> PrefixCheckpointEventProjection | None:
+        proj, _malformed = parse_last_prefix_checkpoint_event(self.document)
+        return proj
+
+    @property
+    def prefix_checkpoint_malformed(self) -> bool:
+        _proj, malformed = parse_last_prefix_checkpoint_event(self.document)
+        return malformed
+
+    @property
+    def kv_rotation(self) -> KvRotationProjection | None:
+        return parse_kv_rotation(self.document)
+
+    @property
+    def speculative_distribution(self) -> SpeculativeDistributionProjection | None:
+        return parse_speculative_distribution(self.document)
+
+    @property
+    def moe_routing_truncation(self) -> MoeRoutingTruncationProjection | None:
+        return parse_moe_routing_truncation(self.document)
+
+    @property
+    def model_footprints(self) -> tuple[ModelFootprintProjection, ...]:
+        return parse_model_footprints(self.document)
+
+    @property
+    def fused_q8_lm_head(self) -> FusedQ8LmHeadProjection | None:
+        return parse_fused_q8_lm_head(self.document)
+
+    @property
+    def fused_q4_cpu_moe_swiglu(self) -> FusedQ4CpuMoeProjection | None:
+        return parse_fused_q4_cpu_moe_swiglu(self.document)
+
+    @property
+    def concurrent_spec_cost_gate(self) -> ConcurrentSpecCostGateProjection | None:
+        return parse_concurrent_spec_cost_gate(self.document)
+
+    @property
+    def tree_draft_verify(self) -> TreeDraftVerifyProjection | None:
+        return parse_tree_draft_verify(self.document)
+
+    @property
+    def w2_repack(self) -> W2RepackProjection | None:
+        return parse_w2_repack_diagnostics(self.document)
+
+    @property
+    def cplm_diagnostics(self) -> dict[str, object] | None:
+        return parse_cplm_diagnostics(self.document)
 
 
 @dataclass(frozen=True)
@@ -1889,6 +3842,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def __init__(
         self, config: SonderInferenceConfig | None = None, *,
         transport=None, get_transport=None,
+        raw_post_transport=None,
         request_admission: HostModelRequestAdmission | None = None,
         env: Mapping[str, str] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -1929,6 +3883,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._health_cache: HealthSnapshot | None = None
         self._health_probe_monotonic = float("-inf")
         self._identity_cache: dict[tuple[str, str], tuple[float, IdentityObservation]] = {}
+        self._identity_flights: dict[tuple[str, str], _IdentityFlight] = {}
         # ``/v1/models`` launch-profile metadata, shared process-wide by
         # default so every gateway instance (status, doctor, the chat loop's
         # context-fit check) costs one GET per endpoint per TTL.
@@ -1943,6 +3898,14 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         # approved worker, rebuilt when its resolved settings change, plus the
         # in-flight count per endpoint and a rotation cursor for ties.
         self._transport_seams = (transport, get_transport)
+        self._raw_post_transport = raw_post_transport
+        self._kv_prefix_revocations_emitted = 0
+        self._kv_prefix_revocations_http_200 = 0
+        self._kv_prefix_revocations_failed = 0
+        self._kv_prefix_last_revoke_generation = 0
+        self._kv_prefix_last_attempted_generation = 0
+        self._last_kv_prefix_inspect_receipt: dict[str, object] | None = None
+        self._last_w2_repack_plan_receipt: dict[str, object] | None = None
         self._workers: dict[str, tuple[tuple, SonderInferenceGateway]] = {}
         self._inflight: dict[str, int] = {}
         # Calls in flight on this endpoint when it serves alone (no placement).
@@ -1957,6 +3920,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._request_ewma_ms: dict[str, float] = {}
         self._locality_table = PrefixLocalityTable(max_entries=locality_max_entries)
         self._last_routing_decision: dict[str, object] | None = None
+        self._last_batch_coalescing: dict[str, object] | None = None
+        global _PROCESS_GATEWAY_OBSERVED
+        with _PROCESS_COALESCING_LOCK:
+            _PROCESS_GATEWAY_OBSERVED = True
         self._observed_health_snaps: dict[str, HealthSnapshot] = {}
         if node_health_gate is not None:
             self._node_health_gate = node_health_gate
@@ -1978,6 +3945,22 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     @property
     def node_health_gate(self) -> NodeHealthGate:
         return self._node_health_gate
+
+    @property
+    def last_batch_coalescing(self) -> dict[str, object] | None:
+        local_diag = getattr(self._call, "batch_coalescing", None)
+        if isinstance(local_diag, dict):
+            return dict(local_diag)
+        return self.last_process_batch_coalescing()
+
+    def last_process_batch_coalescing(self) -> dict[str, object] | None:
+        """Return the process-most-recent completed batch coalescing snapshot."""
+        with self._lock:
+            return (
+                dict(self._last_batch_coalescing)
+                if isinstance(self._last_batch_coalescing, dict)
+                else None
+            )
 
     def node_health_status(self) -> dict[str, dict[str, object]]:
         """Content-free per-endpoint health gate status (NAT-08 + pp/tg baselines)."""
@@ -2380,6 +4363,385 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return cached
         return None
 
+    def cached_health(self) -> HealthSnapshot | None:
+        """Return the last cached health observation without network probing."""
+        with self._lock:
+            return self._health_cache
+
+    def decode_telemetry_summary(
+        self,
+        health_payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Extract normalized SI decode & tree-draft counters without network probing."""
+        if health_payload is not None:
+            return summarize_decode_telemetry(health_payload, source="supplied")
+        snap = self.cached_health()
+        if snap is not None and isinstance(snap.document, Mapping):
+            return summarize_decode_telemetry(snap.document, source="cached", snapshot=snap)
+        return summarize_decode_telemetry(None, source="unavailable")
+
+    def probe_active_capabilities(
+        self,
+        *,
+        model: str | None = None,
+        identity_reader: Callable[[], BackendIdentity] | None = None,
+        cloud_allowed: bool = False,
+        timeout_seconds: float = 10.0,
+        force: bool = False,
+        capabilities: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly opt-in to active protocol capability probing.
+
+        When ``capabilities`` is provided, probes each named capability via
+        :meth:`SonderInferenceProtocolProbe.probe_single_capability`. Otherwise
+        runs the full 4-probe single-session :meth:`probe_capabilities` pass.
+        Never invoked automatically by ``supports_*`` or read-only doctor/status paths.
+        """
+        import importlib
+
+        requested_caps: list[str] | None = None
+        if capabilities is not None:
+            if isinstance(capabilities, (str, bytes)):
+                raise ValueError(f"unsupported capability probe: {capabilities!r}")
+            allowed_caps = ("embeddings", "structured_output", "logprobs", "tool_calling")
+            requested_caps = []
+            for cap in capabilities:
+                if not isinstance(cap, str) or cap not in allowed_caps:
+                    raise ValueError(f"unsupported capability probe: {cap!r}")
+                requested_caps.append(cap)
+
+        probe_mod: Any = importlib.import_module(
+            "sonder_runtime.adapters.inference.sonder_inference_probe"
+        )
+        reader: Callable[[], BackendIdentity] = (
+            identity_reader
+            if identity_reader is not None
+            else probe_mod.SonderInferenceIdentityReader(self, model=model)
+        )
+        probe = probe_mod.SonderInferenceProtocolProbe(
+            self,
+            identity_reader=reader,
+            cloud_allowed=cloud_allowed,
+        )
+        if requested_caps is not None:
+            results: dict[str, Any] = {}
+            for cap in requested_caps:
+                results[cap] = probe.probe_single_capability(
+                    cap, timeout_seconds=timeout_seconds, force=force,
+                )
+            last_map = probe.last_capability_probes
+            return {**dict(last_map), **results} if last_map else results
+        result: dict[str, Any] = probe.probe_capabilities(
+            timeout_seconds=timeout_seconds, force=force,
+        )
+        last_map = probe.last_capability_probes
+        return {**dict(last_map), **result} if last_map else result
+
+    def kv_prefix_revoke_stats(self) -> dict[str, int]:
+        """Return content-free counters for emitted ``kv_prefix_revoke/1`` requests."""
+        with self._lock:
+            return {
+                "kv_prefix_revocations_emitted": self._kv_prefix_revocations_emitted,
+                "last_revoke_generation": self._kv_prefix_last_revoke_generation,
+            }
+
+    def kv_prefix_revoke_detailed_stats(self) -> dict[str, int]:
+        """Return content-free success/failure counters for ``kv_prefix_revoke/1`` attempts."""
+        with self._lock:
+            total = self._kv_prefix_revocations_http_200 + self._kv_prefix_revocations_failed
+            return {
+                "revocations_emitted": total,
+                "revocations_http_200": self._kv_prefix_revocations_http_200,
+                "revocations_failed": self._kv_prefix_revocations_failed,
+                "last_revoke_generation": self._kv_prefix_last_attempted_generation if total > 0 else 0,
+            }
+
+    def revoke_kv_prefix_hint(
+        self,
+        *,
+        principal_sha256: str,
+        scope_sha256: str,
+        minimum_generation: int,
+        model_id: str = "",
+        timeout: float = KV_PREFIX_REVOKE_TIMEOUT_SECONDS,
+    ) -> bool:
+        """POST exact canonical ``sonder.runtime.kv_prefix_revoke/1`` JSON to loopback SI.
+
+        Fails closed (returns ``False``) on malformed digests/generations,
+        non-loopback endpoints, HTTP errors, timeouts, or refused connections so
+        shutdown is never blocked and zero raw prompt/path data is emitted.
+        """
+        from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+            build_canonical_kv_prefix_revoke_json,
+        )
+
+        try:
+            raw_json = build_canonical_kv_prefix_revoke_json(
+                principal_sha256=principal_sha256,
+                scope_sha256=scope_sha256,
+                minimum_generation=minimum_generation,
+            )
+            settings = self.settings()
+        except Exception:  # noqa: BLE001 - fail closed without raising
+            return False
+        if not settings.loopback:
+            return False
+        try:
+            parts = urlsplit(settings.base_url)
+            _ = parts.port
+        except ValueError:
+            return False
+        hostname = (parts.hostname or "").lower()
+        if (
+            parts.scheme not in ("http", "https")
+            or hostname not in ACCEPTED_LOOPBACK_HOSTS
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            return False
+        host_lit = f"[{hostname}]" if ":" in hostname else hostname
+        safe_netloc = f"{host_lit}:{parts.port}" if parts.port is not None else host_lit
+        origin = f"{parts.scheme}://{safe_netloc}"
+        if model_id and (
+            not isinstance(model_id, str)
+            or len(model_id) > 128
+            or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in model_id)
+        ):
+            return False
+        try:
+            raw_timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(raw_timeout):
+            return False
+        bounded_timeout = max(0.05, min(2.0, raw_timeout))
+        url = urlunsplit((parts.scheme, safe_netloc, KV_PREFIX_REVOKE_PATH, "", ""))
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if settings.api_key:
+            headers["Authorization"] = f"Bearer {settings.api_key}"
+        else:
+            headers.update(si_auth_headers(origin, self._env))
+        body = raw_json.encode("ascii")
+        sender = self._raw_post_transport
+        try:
+            with trust_scope(settings.ca_bundle):
+                if callable(sender):
+                    status, _resp_body, error_headers = sender(url, body, headers, bounded_timeout)
+                else:
+                    status, _resp_body, error_headers = _exchange(
+                        "POST", url, headers, body, bounded_timeout, RESPONSE_BODY_LIMIT,
+                    )
+        except Exception:  # noqa: BLE001 - never block foreground shutdown on refused loopback
+            with self._lock:
+                self._kv_prefix_revocations_failed += 1
+                if minimum_generation > self._kv_prefix_last_attempted_generation:
+                    self._kv_prefix_last_attempted_generation = minimum_generation
+            return False
+        if error_headers is None and type(status) is int and 200 <= status < 300:
+            with self._lock:
+                self._kv_prefix_revocations_emitted += 1
+                self._kv_prefix_revocations_http_200 += 1
+                if minimum_generation > self._kv_prefix_last_revoke_generation:
+                    self._kv_prefix_last_revoke_generation = minimum_generation
+                if minimum_generation > self._kv_prefix_last_attempted_generation:
+                    self._kv_prefix_last_attempted_generation = minimum_generation
+            return True
+        with self._lock:
+            self._kv_prefix_revocations_failed += 1
+            if minimum_generation > self._kv_prefix_last_attempted_generation:
+                self._kv_prefix_last_attempted_generation = minimum_generation
+        return False
+
+    def last_kv_prefix_inspect_receipt(self) -> dict[str, object] | None:
+        """Return a copy of the last verified ``kv_prefix_inspect_receipt/1`` without probing."""
+        with self._lock:
+            return dict(self._last_kv_prefix_inspect_receipt) if self._last_kv_prefix_inspect_receipt is not None else None
+
+    def last_w2_repack_plan_receipt(self) -> dict[str, object] | None:
+        """Return a copy of the last verified ``w2_repack_plan_receipt/1`` without probing."""
+        with self._lock:
+            return dict(self._last_w2_repack_plan_receipt) if self._last_w2_repack_plan_receipt is not None else None
+
+    def _post_loopback_json_receipt(
+        self,
+        path: str,
+        payload: Mapping[str, object],
+        timeout: float,
+    ) -> dict[str, object] | None:
+        try:
+            settings = self.settings()
+        except Exception:  # noqa: BLE001 - fail closed without raising
+            return None
+        if not settings.loopback:
+            return None
+        try:
+            parts = urlsplit(settings.base_url)
+            _ = parts.port
+        except ValueError:
+            return None
+        hostname = (parts.hostname or "").lower()
+        if (
+            parts.scheme not in ("http", "https")
+            or hostname not in ACCEPTED_LOOPBACK_HOSTS
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            return None
+        host_lit = f"[{hostname}]" if ":" in hostname else hostname
+        safe_netloc = f"{host_lit}:{parts.port}" if parts.port is not None else host_lit
+        origin = f"{parts.scheme}://{safe_netloc}"
+        try:
+            raw_timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(raw_timeout):
+            return None
+        bounded_timeout = max(0.05, min(2.0, raw_timeout))
+        url = urlunsplit((parts.scheme, safe_netloc, path, "", ""))
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if settings.api_key:
+            headers["Authorization"] = f"Bearer {settings.api_key}"
+        else:
+            headers.update(si_auth_headers(origin, self._env))
+        try:
+            body = json.dumps(
+                dict(payload),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("ascii")
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return None
+        sender = self._raw_post_transport
+        try:
+            with trust_scope(settings.ca_bundle):
+                if callable(sender):
+                    status, resp_body, error_headers = sender(url, body, headers, bounded_timeout)
+                else:
+                    status, resp_body, error_headers = _exchange(
+                        "POST",
+                        url,
+                        headers,
+                        body,
+                        bounded_timeout,
+                        _LOOPBACK_RECEIPT_BODY_LIMIT,
+                    )
+        except Exception:  # noqa: BLE001 - fail closed on refused/timed-out loopback
+            return None
+        if error_headers is not None or type(status) is not int or not (200 <= status < 300):
+            return None
+        if not isinstance(resp_body, (bytes, bytearray)) or len(resp_body) > _LOOPBACK_RECEIPT_BODY_LIMIT:
+            return None
+        dup_found = False
+
+        def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            nonlocal dup_found
+            out = dict(pairs)
+            if len(out) != len(pairs):
+                dup_found = True
+            return out
+
+        try:
+            doc = json.loads(
+                bytes(resp_body).decode("utf-8"),
+                object_pairs_hook=_unique_pairs,
+                parse_constant=_reject_nonfinite_constant,
+            )
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if dup_found or not isinstance(doc, dict):
+            return None
+        return doc
+
+    def inspect_kv_prefix_hint(
+        self,
+        *,
+        principal_sha256: str,
+        scope_sha256: str,
+        model_id: str = "",
+        tokenizer: str = "",
+        chat_template: str = "",
+        timeout: float = KV_PREFIX_REVOKE_TIMEOUT_SECONDS,
+    ) -> dict[str, object] | None:
+        """POST canonical ``sonder.runtime.kv_prefix_inspect/1`` to loopback SI and cache receipt."""
+        if (
+            not isinstance(principal_sha256, str)
+            or not _HEX64_LOWER_RE.fullmatch(principal_sha256)
+            or not isinstance(scope_sha256, str)
+            or not _HEX64_LOWER_RE.fullmatch(scope_sha256)
+        ):
+            return None
+        if (
+            not _is_printable_ascii_bounded(model_id, max_len=128)
+            or not _is_printable_ascii_bounded(tokenizer, max_len=128)
+            or not _is_printable_ascii_bounded(chat_template, max_len=128)
+        ):
+            return None
+        payload: dict[str, object] = {
+            "schema": KV_PREFIX_INSPECT_SCHEMA,
+            "principal_sha256": principal_sha256,
+            "scope_sha256": scope_sha256,
+        }
+        if model_id:
+            payload["model_id"] = model_id
+        if tokenizer:
+            payload["tokenizer"] = tokenizer
+        if chat_template:
+            payload["chat_template"] = chat_template
+        doc = self._post_loopback_json_receipt(KV_PREFIX_INSPECT_PATH, payload, timeout)
+        normalized = _validate_kv_prefix_inspect_receipt(doc)
+        if normalized is None:
+            return None
+        with self._lock:
+            self._last_kv_prefix_inspect_receipt = dict(normalized)
+        return dict(normalized)
+
+    def plan_w2_repack_tier(
+        self,
+        *,
+        format: str,
+        blocks: int,
+        training_active: bool = True,
+        igpu_available: bool = False,
+        ccd1_us_per_group: float | None = None,
+        timeout: float = KV_PREFIX_REVOKE_TIMEOUT_SECONDS,
+    ) -> dict[str, object] | None:
+        """POST canonical ``sonder.runtime.w2_repack_plan_request/1`` to loopback SI and cache receipt."""
+        if format not in ("pq2_0", "q4_0"):
+            return None
+        if type(blocks) is not int or not (0 <= blocks <= _W2_PLAN_MAX_BLOCKS):
+            return None
+        if type(training_active) is not bool or type(igpu_available) is not bool:
+            return None
+        if ccd1_us_per_group is not None:
+            if isinstance(ccd1_us_per_group, bool) or not isinstance(ccd1_us_per_group, (int, float)):
+                return None
+            rate = float(ccd1_us_per_group)
+            if not math.isfinite(rate) or rate <= 0.0 or rate > 1000.0:
+                return None
+        else:
+            rate = None
+        payload: dict[str, object] = {
+            "schema": W2_REPACK_PLAN_REQUEST_SCHEMA,
+            "format": format,
+            "blocks": blocks,
+            "training_active": training_active,
+            "igpu_available": igpu_available,
+        }
+        if rate is not None:
+            payload["ccd1_us_per_group"] = rate
+        doc = self._post_loopback_json_receipt(W2_REPACK_PLAN_PATH, payload, timeout)
+        normalized = _validate_w2_repack_plan_receipt(doc)
+        if normalized is None:
+            return None
+        with self._lock:
+            self._last_w2_repack_plan_receipt = dict(normalized)
+        return dict(normalized)
+
     def health(
         self, *, settings: SonderInferenceConfig | None = None,
         timeout: float | None = None, refresh: bool = False,
@@ -2696,6 +5058,146 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             fim_supported, tier=tier, model=model, refresh=refresh,
         )
 
+    def capability_support_summary(
+        self,
+        *,
+        tier: str | None = None,
+        model: str | None = None,
+        allow_probe: bool = False,
+    ) -> dict[str, object]:
+        """Return cached/non-probing capability flags (rerank, fim, structured_output, logprobs, embeddings)."""
+        try:
+            settings = self.settings()
+        except Exception:  # noqa: BLE001 - capability summary fails closed
+            return {
+                "rerank": None,
+                "fim": None,
+                "structured_output": None,
+                "logprobs": None,
+                "embeddings": None,
+                "cached": False,
+                "stale": False,
+            }
+        if allow_probe:
+            rerank_ok = self.supports_rerank(tier=tier, model=model, refresh=False)
+            fim_ok = self.supports_fim(tier=tier, model=model, refresh=False)
+            structured_ok = self.supports_structured_output(tier=tier, model=model, refresh=False)
+            logprobs_ok = self.supports_logprobs(tier=tier, model=model, refresh=False)
+            embeddings_ok = self.supports_embeddings(tier=tier, model=model, refresh=False)
+            after_snap = self.cached_health()
+            after_fresh = self._peek_health(settings)
+            if (
+                after_snap is None
+                or after_snap.state != "ready"
+                or after_snap.base_url != settings.base_url
+            ):
+                return {
+                    "rerank": None,
+                    "fim": None,
+                    "structured_output": None,
+                    "logprobs": None,
+                    "embeddings": None,
+                    "cached": False,
+                    "stale": True,
+                }
+            return {
+                "rerank": rerank_ok,
+                "fim": fim_ok,
+                "structured_output": structured_ok,
+                "logprobs": logprobs_ok,
+                "embeddings": embeddings_ok,
+                "cached": True,
+                "stale": after_fresh is None,
+            }
+        # Non-probing path: strictly inspect cached snapshots without calling health()
+        # or supports_*() (which may probe stale workers).
+        fresh = self._peek_health(settings)
+        cached = fresh if fresh is not None else self.cached_health()
+        resolved_model = (
+            model
+            if model is not None
+            else (settings.tier_models.get(tier, settings.model) if tier else None)
+        )
+        has_valid_primary = (
+            cached is not None
+            and cached.state == "ready"
+            and cached.base_url == settings.base_url
+        )
+        rerank_val = False
+        fim_val = False
+        structured_val = False
+        logprobs_val = False
+        embeddings_val = False
+        has_any_cached = has_valid_primary
+        is_stale = cached is not None and fresh is None
+        if has_valid_primary and cached is not None:
+            if resolved_model is None or self._serves(cached, resolved_model):
+                rerank_val = rerank_supported(cached.document, model=resolved_model)
+                fim_val = fim_supported(cached.document, model=resolved_model)
+                structured_val = structured_output_supported(cached.document, model=resolved_model)
+                logprobs_val = logprobs_supported(cached.document, model=resolved_model)
+                embeddings_val = embeddings_supported(cached.document, model=resolved_model)
+        if not settings.private_worker and settings.workers and (
+            not rerank_val
+            or not fim_val
+            or not structured_val
+            or not logprobs_val
+            or not embeddings_val
+        ):
+            with self._lock:
+                existing_workers = [
+                    (spec, self._workers[spec.url][1])
+                    for spec in settings.workers
+                    if spec.url in self._workers
+                ]
+            for spec, worker_gw in existing_workers:
+                try:
+                    worker_settings = self._worker_settings(settings, spec)
+                    worker_snap = worker_gw._peek_health(worker_settings)
+                    if worker_snap is None or worker_snap.document is None:
+                        continue
+                    if worker_snap.state != "ready" and not worker_snap.busy:
+                        continue
+                    if resolved_model is not None:
+                        if resolved_model == DEFAULT_MODEL:
+                            continue
+                        if self._worker_snapshot(
+                            worker_gw, worker_settings, worker_snap, resolved_model,
+                        ) is None:
+                            continue
+                    has_any_cached = True
+                    if not rerank_val:
+                        rerank_val = rerank_supported(worker_snap.document, model=resolved_model)
+                    if not fim_val:
+                        fim_val = fim_supported(worker_snap.document, model=resolved_model)
+                    if not structured_val:
+                        structured_val = structured_output_supported(worker_snap.document, model=resolved_model)
+                    if not logprobs_val:
+                        logprobs_val = logprobs_supported(worker_snap.document, model=resolved_model)
+                    if not embeddings_val:
+                        embeddings_val = embeddings_supported(worker_snap.document, model=resolved_model)
+                except Exception:  # noqa: BLE001 - skip unusable worker without probing
+                    continue
+        if not has_any_cached:
+            return {
+                "rerank": None,
+                "fim": None,
+                "structured_output": None,
+                "logprobs": None,
+                "embeddings": None,
+                "cached": False,
+                "stale": cached is not None,
+            }
+        return {
+            "rerank": rerank_val,
+            "fim": fim_val,
+            "structured_output": structured_val,
+            "logprobs": logprobs_val,
+            "embeddings": embeddings_val,
+            "cached": True,
+            "stale": is_stale,
+        }
+
     def prefix_locality_status(self) -> dict[str, object]:
         """Bounded cache-locality counters and last routing decision (content-free)."""
         with self._lock:
@@ -2707,23 +5209,54 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
     # -- identity ----------------------------------------------------------
 
-    def observe_identity(self, model: str | None = None) -> IdentityObservation:
-        """Read ``/v1/sonder/identity``; never fabricates a missing value."""
-        settings = self.settings()
-        check_endpoint_policy(settings)
+    def _fetch_identity_observation(
+        self,
+        settings: SonderInferenceConfig,
+        model: str | None,
+        *,
+        probe_timeout: float,
+        deadline: float,
+        display_only: bool,
+    ) -> IdentityObservation:
         key = (settings.base_url, model or "")
-        now = self._monotonic()
-        with self._lock:
-            cached = self._identity_cache.get(key)
-        if cached is not None and now - cached[0] < settings.health_ttl_seconds:
-            return cached[1]
         path = "/v1/sonder/identity"
         if model:
             path += "?model=" + quote(model, safe="")
         self._call.settings = settings
         cfg = OpenAICompatibleConfig(base_url=settings.base_url, api_key=settings.api_key)
-        with trust_scope(settings.ca_bundle):
-            status, document = self.get_json(path, timeout=HEALTH_PROBE_TIMEOUT_SECONDS, cfg=cfg)
+        snap = self._peek_health(settings)
+        had_ready_health = snap is not None and snap.state == "ready"
+        now = self._monotonic()
+        remaining = deadline - now
+        if remaining <= 0.0:
+            raise DeadlineExceeded("sonder-inference identity probe deadline expired")
+        first_timeout = (
+            max(0.001, remaining)
+            if (had_ready_health or display_only)
+            else max(0.001, min(probe_timeout, remaining))
+        )
+        try:
+            with trust_scope(settings.ca_bundle), connect_timeout_scope(min(probe_timeout, first_timeout)):
+                status, document = self.get_json(path, timeout=first_timeout, cfg=cfg)
+        except DeadlineExceeded:
+            if display_only:
+                raise
+            remaining = deadline - self._monotonic()
+            if remaining <= 0.001:
+                raise
+            if not had_ready_health:
+                health_snap = self.health(
+                    settings=settings, timeout=max(0.001, min(1.0, probe_timeout, remaining)),
+                )
+                if health_snap.state != "ready":
+                    raise
+                remaining = deadline - self._monotonic()
+                if remaining <= 0.001:
+                    raise
+            retry_timeout = max(0.001, remaining)
+            self._call.settings = settings
+            with trust_scope(settings.ca_bundle), connect_timeout_scope(min(probe_timeout, retry_timeout)):
+                status, document = self.get_json(path, timeout=retry_timeout, cfg=cfg)
         if status == 404:
             raise InvalidInput("sonder-inference does not serve model %r" % (model or ""))
         if status in (401, 403):
@@ -2757,13 +5290,125 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             self._identity_cache[key] = (self._monotonic(), observation)
         return observation
 
-    def backend_identity(self, model: str | None = None) -> BackendIdentity | None:
-        """The measured identity for display; synthetic ones included."""
-        return self.observe_identity(model).identity
+    def observe_identity(
+        self,
+        model: str | None = None,
+        *,
+        refresh: bool = False,
+        display_only: bool = False,
+    ) -> IdentityObservation:
+        """Read ``/v1/sonder/identity`` with keyed single-flight coalescing.
 
-    def routing_identity(self, model: str | None = None) -> BackendIdentity | None:
+        ``display_only=True`` caps the wait to ``IDENTITY_DISPLAY_TIMEOUT_SECONDS``
+        so status endpoints never stall on cold identity hashing, while
+        ``refresh=True`` bypasses both the cache and any pre-existing flight so
+        explicit attestation probes always perform a fresh fetch.
+        """
+        settings = self.settings()
+        check_endpoint_policy(settings)
+        key = (settings.base_url, model or "")
+        probe_timeout = max(
+            0.001,
+            min(float(settings.health_timeout_seconds), float(HEALTH_PROBE_TIMEOUT_SECONDS)),
+        )
+        request_cap = max(
+            0.001,
+            min(float(settings.timeout_seconds), float(IDENTITY_COLD_TIMEOUT_SECONDS)),
+        )
+        budget = (
+            min(request_cap, probe_timeout, float(IDENTITY_DISPLAY_TIMEOUT_SECONDS))
+            if display_only
+            else request_cap
+        )
+        caller_deadline = self._monotonic() + budget
+
+        if refresh:
+            return self._fetch_identity_observation(
+                settings,
+                model,
+                probe_timeout=probe_timeout,
+                deadline=caller_deadline,
+                display_only=display_only,
+            )
+
+        for _attempt in range(2):
+            now = self._monotonic()
+            flight: _IdentityFlight | None = None
+            is_leader = False
+            with self._lock:
+                cached = self._identity_cache.get(key)
+                if cached is not None and now - cached[0] < settings.health_ttl_seconds:
+                    return cached[1]
+                existing = self._identity_flights.get(key)
+                if existing is None:
+                    flight = _IdentityFlight(display_only=display_only)
+                    self._identity_flights[key] = flight
+                    is_leader = True
+                else:
+                    flight = existing
+
+            if not is_leader:
+                wait_timeout = caller_deadline - self._monotonic()
+                if wait_timeout <= 0.0 or not flight.event.wait(timeout=wait_timeout):
+                    raise DeadlineExceeded(
+                        "sonder-inference identity probe timed out after %.2fs" % budget
+                    )
+                if flight.observation is not None:
+                    return flight.observation
+                err = flight.error
+                if (
+                    flight.display_only
+                    and not display_only
+                    and isinstance(err, DeadlineExceeded)
+                    and self._monotonic() < caller_deadline
+                ):
+                    continue
+                if err is not None:
+                    raise err
+                raise DependencyUnavailable("sonder-inference identity probe failed")
+
+            try:
+                observation = self._fetch_identity_observation(
+                    settings,
+                    model,
+                    probe_timeout=probe_timeout,
+                    deadline=caller_deadline,
+                    display_only=display_only,
+                )
+            except BaseException as exc:
+                with self._lock:
+                    flight.error = exc
+                    if self._identity_flights.get(key) is flight:
+                        self._identity_flights.pop(key, None)
+                    flight.event.set()
+                raise
+            with self._lock:
+                flight.observation = observation
+                if self._identity_flights.get(key) is flight:
+                    self._identity_flights.pop(key, None)
+                flight.event.set()
+            return observation
+
+        raise DeadlineExceeded("sonder-inference identity probe deadline expired")
+
+    def backend_identity(
+        self,
+        model: str | None = None,
+        *,
+        refresh: bool = False,
+        display_only: bool = False,
+    ) -> BackendIdentity | None:
+        """The measured identity for display; synthetic ones included."""
+        return self.observe_identity(model, refresh=refresh, display_only=display_only).identity
+
+    def routing_identity(
+        self,
+        model: str | None = None,
+        *,
+        refresh: bool = False,
+    ) -> BackendIdentity | None:
         """The identity usable as routing evidence: never a synthetic one."""
-        observation = self.observe_identity(model)
+        observation = self.observe_identity(model, refresh=refresh, display_only=False)
         return None if observation.synthetic else observation.identity
 
     # -- status ------------------------------------------------------------
@@ -3348,10 +5993,17 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             provider=PROVIDER_ID, state="unavailable", healthy=False,
             capabilities=sorted(CAPABILITIES), models=[], fallback=None,
             fallback_count=0, busy=False,
+            batch_coalescing=self.last_process_batch_coalescing(),
         )
         try:
             settings = self.settings()
             entry["base_url"] = settings.display_base_url
+            raw_source = getattr(settings, "base_url_source", None)
+            entry["base_url_source"] = (
+                raw_source
+                if isinstance(raw_source, str) and raw_source in _ALLOWED_BASE_URL_SOURCES
+                else "unknown"
+            )
             entry["tier_models"] = self._tier_models(settings)
             if settings.workers:
                 entry["workers"] = self._workers_status(settings)
@@ -3385,7 +6037,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             entry["telemetry"] = {key: base + path for key, path in TELEMETRY_PATHS.items()}
         if snap.state == "ready" and not snap.busy:
             try:
-                identity = self.backend_identity()
+                identity = self.backend_identity(display_only=True)
             except Exception as exc:  # noqa: BLE001 - identity is optional display data
                 logger.info("sonder-inference identity unavailable: %s", _bounded(
                     exc if isinstance(exc, SonderError) else type(exc).__name__,
@@ -3441,6 +6093,60 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         if pool is None:
             raise InvalidInput("no OllamaWorkerPool is attached to SonderInferenceGateway")
         return pool.register_worker(origin, allow_remote=allow_remote, refresh=refresh)
+
+    def tool_capable_models(self) -> tuple[str, ...]:
+        """Return model ids known to support native tool calling without blocking I/O."""
+        flag = _native_tools_flag(self._env)
+        if flag == "off":
+            return ()
+        with self._lock:
+            snap = self._health_cache
+        candidates: set[str] = set()
+        tier_models: set[str] = set()
+        try:
+            for tier_model in self.served_tier_models().get(PROVIDER_ID, {}).values():
+                if isinstance(tier_model, str) and tier_model.strip():
+                    cleaned = tier_model.strip()
+                    candidates.add(cleaned)
+                    tier_models.add(cleaned)
+        except Exception:  # noqa: BLE001 - discovery metadata never fails
+            pass
+        env_map = self._env if self._env is not None else os.environ
+        env_model = str(env_map.get("SONDER_INFERENCE_MODEL", "") or "").strip()
+        if env_model:
+            candidates.add(env_model)
+        try:
+            cfg_model = str(self.settings().model or "").strip()
+            if cfg_model:
+                candidates.add(cfg_model)
+        except Exception:  # noqa: BLE001 - discovery metadata never fails
+            pass
+        if snap is not None and isinstance(snap.document, Mapping):
+            raw_default = snap.document.get("default_model")
+            if isinstance(raw_default, str) and raw_default.strip():
+                candidates.add(raw_default.strip())
+            raw_models = snap.document.get("models")
+            if isinstance(raw_models, list):
+                for item in raw_models:
+                    if isinstance(item, Mapping):
+                        for key in ("id", "name"):
+                            val = item.get(key)
+                            if isinstance(val, str) and val.strip():
+                                candidates.add(val.strip())
+                                break
+        if snap is None or snap.document is None:
+            if flag != "on":
+                return ()
+            if tier_models:
+                candidates.add("sonder")
+            return tuple(sorted(candidates))
+        supported: set[str] = set()
+        for model_name in candidates:
+            if native_tools_supported(snap.document, model=model_name, env=self._env):
+                supported.add(model_name)
+        if supported & tier_models:
+            supported.add("sonder")
+        return tuple(sorted(supported))
 
     def unified_worker_status(
         self,
@@ -3513,6 +6219,16 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 raw_models = gw_row.get("models")
                 if isinstance(raw_models, list):
                     available_models.update(str(m) for m in raw_models if m)
+                raw_supports = gw_row.get("supports_tools")
+                if isinstance(raw_supports, Mapping):
+                    for m_name, is_supported in raw_supports.items():
+                        if is_supported and isinstance(m_name, str) and m_name.strip():
+                            tool_capable_models.add(m_name.strip())
+                if gw_row.get("tool_calling") is True and isinstance(raw_models, list):
+                    tool_capable_models.update(
+                        str(m).strip() for m in raw_models if isinstance(m, str) and m.strip()
+                    )
+        tool_capable_models.update(self.tool_capable_models())
 
         return {
             "worker_count": len(unified_workers),
@@ -3530,22 +6246,48 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     # -- generate ----------------------------------------------------------
 
     @staticmethod
+    def _normalize_output_budget(options: Mapping[str, object]) -> int | None:
+        """Normalize ``num_predict`` and ``max_tokens`` once; reject contradictions."""
+        parsed: dict[str, int] = {}
+        for name in ("num_predict", "max_tokens"):
+            if name not in options or options[name] is None:
+                continue
+            raw = options[name]
+            if type(raw) is bool or not isinstance(raw, (int, float)):
+                raise InvalidInput("option %r must be a number" % name)
+            if not math.isfinite(float(raw)) or float(raw) != int(raw):
+                raise InvalidInput("option %r must be an integer" % name)
+            parsed[name] = int(raw)
+        if "num_predict" in parsed and "max_tokens" in parsed:
+            if parsed["num_predict"] != parsed["max_tokens"]:
+                raise InvalidInput(
+                    "options 'num_predict' (%d) and 'max_tokens' (%d) conflict"
+                    % (parsed["num_predict"], parsed["max_tokens"])
+                )
+        return parsed.get("max_tokens", parsed.get("num_predict"))
+
+    @staticmethod
     def _payload_options(options: Mapping[str, object]) -> dict[str, object]:
         for name in _UNSUPPORTED_OPTIONS:
             if options.get(name) not in (None, False, "", [], {}):
                 raise InvalidInput("sonder-inference v1 does not support the %r option" % name)
+        output_budget = SonderInferenceGateway._normalize_output_budget(options)
         payload: dict[str, object] = {}
         for option, wire in _FORWARDED_OPTIONS.items():
+            if option in ("num_predict", "max_tokens"):
+                continue
             if option not in options or options[option] is None:
                 continue
             value = options[option]
             if type(value) is bool or not isinstance(value, (int, float)):
                 raise InvalidInput("option %r must be a number" % option)
             if option in _INTEGER_OPTIONS:
-                if float(value) != int(value):
+                if not math.isfinite(float(value)) or float(value) != int(value):
                     raise InvalidInput("option %r must be an integer" % option)
                 value = int(value)
             payload[wire] = value
+        if output_budget is not None:
+            payload["max_tokens"] = output_budget
         stop = options.get("stop")
         if stop is not None:
             if isinstance(stop, str):
@@ -3942,10 +6684,18 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             usable.append((key, gateway, endpoint))
         return usable
 
+    @staticmethod
+    def _request_uses_fim_options(request: ModelRequest) -> bool:
+        opts = request.options
+        return isinstance(opts, Mapping) and any(
+            key in opts for key in ("input_prefix", "input_suffix", "input_extra")
+        )
+
     def _placement_candidates(self, request: ModelRequest, settings: SonderInferenceConfig,
                               context: OperationContext):
         """``[(key, gateway, settings)]`` for the primary and each usable worker."""
         model = self.select_model(request, settings)
+        needs_fim = self._request_uses_fim_options(request)
         needs_tools = self._request_uses_native_tools(request)
         opts = request.options or {}
         needs_structured_output = _normalize_response_format(opts.get("response_format")) is not None
@@ -3953,6 +6703,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         needs_logprobs = parsed_logprobs is True
 
         def _supports_all(doc: Mapping[str, object] | None) -> bool:
+            if needs_fim and not fim_supported(doc, model=model):
+                return False
             if needs_tools and not native_tools_supported(doc, model=model, env=self._env):
                 return False
             if needs_structured_output and not structured_output_supported(doc, model=model):
@@ -4084,36 +6836,87 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             )
 
     @staticmethod
+    def _validate_cache_retention_options(
+        options: Mapping[str, object],
+        routing_metadata: Mapping[str, object] | None = None,
+    ) -> tuple[bool, bool | None, str | None]:
+        raw_no_retain = options.get("no_cache_retain")
+        if raw_no_retain is not None and not isinstance(raw_no_retain, bool):
+            raise InvalidInput("option 'no_cache_retain' must be a boolean")
+        raw_cache_prompt = options.get("cache_prompt")
+        if raw_cache_prompt is not None and not isinstance(raw_cache_prompt, bool):
+            raise InvalidInput("option 'cache_prompt' must be a boolean")
+        raw_cache_key = options.get("prompt_cache_key")
+        clean_cache_key: str | None = None
+        if raw_cache_key is not None:
+            if not isinstance(raw_cache_key, str):
+                raise InvalidInput("option 'prompt_cache_key' must be a string of 1 to 256 UTF-8 bytes")
+            trimmed = raw_cache_key.strip()
+            encoded_len = len(trimmed.encode("utf-8"))
+            if not 1 <= encoded_len <= 256:
+                raise InvalidInput("option 'prompt_cache_key' must be a string of 1 to 256 UTF-8 bytes")
+            clean_cache_key = trimmed
+        meta_no_retain = (
+            isinstance(routing_metadata, Mapping) and routing_metadata.get("no_cache_retain") is True
+        )
+        no_retain = bool(raw_no_retain is True or raw_cache_prompt is False or meta_no_retain)
+        return (
+            no_retain,
+            raw_cache_prompt if isinstance(raw_cache_prompt, bool) else None,
+            None if no_retain else clean_cache_key,
+        )
+
+    @staticmethod
     def _extract_routing_hints(
         request: ModelRequest,
         context: OperationContext,
         model: str,
     ) -> _RoutingHints:
         options = request.options or {}
-        manifest = getattr(request, "prefix_manifest", None)
-        manifest_key = (
-            manifest.get("cache_key")
-            if isinstance(manifest, Mapping)
-            else getattr(manifest, "cache_key", None)
-        )
-        raw_cache_key = options.get("prompt_cache_key")
-        conv_key = _conversation_key(context)
-        if isinstance(manifest_key, str) and manifest_key.strip():
-            prefix_key = "pfx:" + manifest_key.strip()
-        elif isinstance(raw_cache_key, str) and raw_cache_key.strip():
-            prefix_key = "key:" + raw_cache_key.strip()
-        elif conv_key:
-            prefix_key = "conv:" + conv_key
-        elif (request.system or "").strip() or request.history:
-            prefix_key = digest_key_parts(
-                "hist",
-                {
-                    "system": request.system or "",
-                    "history": list(request.history or ()),
-                },
-            )
-        else:
+        if request_disables_cache_retention(request):
             prefix_key = ""
+        else:
+            manifest = getattr(request, "prefix_manifest", None)
+            manifest_key = (
+                manifest.get("cache_key")
+                if isinstance(manifest, Mapping)
+                else getattr(manifest, "cache_key", None)
+            )
+            raw_cache_key = options.get("prompt_cache_key")
+            conv_key = _conversation_key(context)
+            if isinstance(manifest_key, str) and manifest_key.strip():
+                prefix_key = "pfx:" + manifest_key.strip()
+            elif isinstance(raw_cache_key, str) and raw_cache_key.strip():
+                prefix_key = "key:" + raw_cache_key.strip()
+            elif conv_key:
+                prefix_key = "conv:" + conv_key
+            elif (request.system or "").strip() or request.history:
+                prefix_key = digest_key_parts(
+                    "hist",
+                    {
+                        "system": request.system or "",
+                        "history": list(request.history or ()),
+                    },
+                )
+            else:
+                # Deterministic shared-prefix affinity key for prompt-only sibling
+                # fanout/FIM requests that share at least DEFAULT_GROUP_MIN_PREFIX_CHARS
+                # leading characters (isolated per principal).
+                raw_fim_prefix = options.get("input_prefix")
+                prompt_prefix_source = (
+                    (raw_fim_prefix if isinstance(raw_fim_prefix, str) else "")
+                    + (request.prompt or "")
+                )
+                if len(prompt_prefix_source) >= DEFAULT_GROUP_MIN_PREFIX_CHARS:
+                    prefix_key = digest_key_parts(
+                        "prompt-pfx",
+                        {
+                            "principal": context.principal_id,
+                            "prefix": prompt_prefix_source[:DEFAULT_GROUP_MIN_PREFIX_CHARS],
+                        },
+                    )
+                else:
+                    prefix_key = ""
 
         raw_rf = options.get("response_format")
         rf_type = str(raw_rf.get("type") or "") if isinstance(raw_rf, Mapping) else ""
@@ -4144,6 +6947,22 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             est_prompt = approx
         else:
             total_chars = len(request.system or "") + len(request.prompt or "")
+            raw_fim_prefix = options.get("input_prefix")
+            if isinstance(raw_fim_prefix, str):
+                total_chars += len(raw_fim_prefix)
+            raw_fim_suffix = options.get("input_suffix")
+            if isinstance(raw_fim_suffix, str):
+                total_chars += len(raw_fim_suffix)
+            raw_fim_extra = options.get("input_extra")
+            if isinstance(raw_fim_extra, (list, tuple)):
+                for extra_item in raw_fim_extra:
+                    if isinstance(extra_item, Mapping):
+                        fn = extra_item.get("filename")
+                        tx = extra_item.get("text")
+                        if isinstance(fn, str):
+                            total_chars += len(fn)
+                        if isinstance(tx, str):
+                            total_chars += len(tx)
             for entry in request.history or ():
                 if isinstance(entry, Mapping):
                     content = entry.get("content")
@@ -4155,7 +6974,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     total_chars += len(str(entry[1] or ""))
             est_prompt = max(1, total_chars // _CHAR_PER_TOKEN_ESTIMATE) if total_chars > 0 else 0
 
-        raw_predict = options.get("num_predict", options.get("max_tokens"))
+        raw_predict = SonderInferenceGateway._normalize_output_budget(options)
         if type(raw_predict) is int and raw_predict > 0:
             expected_decode = min(raw_predict, _MAX_EXPECTED_DECODE_TOKENS)
         else:
@@ -4458,6 +7277,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def _generate_here(self, request: ModelRequest, context: OperationContext) -> ModelResponse:
         context = self._with_request_cancel_token(request, context)
         self._call.response_meta = {}
+        if self._request_uses_fim_options(request):
+            return self._generate_fim_here(request, context)
         if (
             not (request.prompt or "").strip()
             and not self._history_ends_with_tool(request)
@@ -4483,6 +7304,12 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         reasoning_effort = _check_effort(raw_effort) if raw_effort is not None else None
         options.pop("cancel_token", None)  # folded into ``context`` above, never sent
         options.pop("cancel_event", None)
+        no_retain, _raw_cache_prompt, explicit_cache_key = self._validate_cache_retention_options(
+            options, request.routing_metadata,
+        )
+        options.pop("no_cache_retain", None)
+        options.pop("cache_prompt", None)
+        options.pop("prompt_cache_key", None)
         tools = _normalize_tools(raw_tools)
         tool_choice = _normalize_tool_choice(raw_tool_choice, tools)
         response_format = _normalize_response_format(raw_response_format)
@@ -4517,7 +7344,28 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             payload["top_logprobs"] = top_logprobs
         if live is not None:
             payload["stream_options"] = {"include_usage": True}
-        cache_key = _conversation_key(context)
+        cache_key: str | None = None
+        if not no_retain:
+            if explicit_cache_key is not None:
+                cache_key = explicit_cache_key
+            else:
+                cache_key = _conversation_key(context)
+                if cache_key is None:
+                    manifest = getattr(request, "prefix_manifest", None)
+                    manifest_key = (
+                        manifest.get("cache_key")
+                        if isinstance(manifest, Mapping)
+                        else getattr(manifest, "cache_key", None)
+                    )
+                    if isinstance(manifest_key, str) and manifest_key.strip():
+                        cache_key = digest_key_parts(
+                            "pfx",
+                            {
+                                "principal": context.principal_id,
+                                "model": model,
+                                "manifest": manifest_key.strip(),
+                            },
+                        )
         if cache_key is not None:
             payload["prompt_cache_key"] = cache_key
         self._call.settings = settings
@@ -4560,7 +7408,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 merged["reasoning_effort"] = reasoning_effort
                 payload["chat_template_kwargs"] = merged
         started = time.monotonic()
-        data = self._post_with_transient_retry(payload, cfg, settings, context, live)
+        with _force_no_capture_scope(no_retain):
+            data = self._post_with_transient_retry(payload, cfg, settings, context, live)
         self._check_liveness(context, phase="during model call")
 
         def served_model(result: dict) -> str:
@@ -4598,7 +7447,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         )
         repaired = False
         if (empty_length and think is None
-                and thinking_supported(snap.document, self._env)
+                and (thinking_supported(snap.document, self._env)
+                     or has_empty_content_at_length_signal(si_meta, message))
                 and (live is None or not live.generated and not live.cancelled)):
             # The model used its entire cap on private reasoning. No answer
             # reached the caller, so one non-thinking retry can recover it.
@@ -4631,6 +7481,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 )
                 response_logprobs = _extract_response_logprobs(data)
                 repaired = True
+        used_empty_length_fallback = False
         if tool_calls:
             choices = data.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices else None
@@ -4643,7 +7494,25 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             else:
                 raise DependencyUnavailable("sonder-inference returned invalid message content")
         else:
-            text = require_model_text(self._extract_text(data))
+            choices = data.get("choices")
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            finish_now = choice.get("finish_reason") if isinstance(choice, dict) else None
+            raw_content = message.get("content") if isinstance(message, dict) else None
+            if raw_content is None or isinstance(raw_content, str):
+                candidate_text, used_empty_length_fallback = resolve_empty_content_at_length_text(
+                    raw_content if isinstance(raw_content, str) else "",
+                    finish_reason=finish_now,
+                    si_meta=si_meta,
+                    message=message,
+                    env=self._env,
+                )
+            else:
+                candidate_text = ""
+            if used_empty_length_fallback:
+                text = require_model_text(candidate_text)
+            else:
+                text = require_model_text(self._extract_text(data))
         usage = data.get("usage")
         if usage is None:
             usage = {}
@@ -4658,7 +7527,20 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         telemetry = from_openai_compatible({**data, "timings": timings}, with_usage=True)
         prompt_count = usage.get("prompt_tokens")
         if prompt_count is None:
-            prompt_count = timings.get("prompt_n")
+            raw_total = timings.get("prompt_total_n")
+            raw_prompt_n = timings.get("prompt_n")
+            raw_cache_n = timings.get("cache_n")
+            if type(raw_total) is int and raw_total >= 0:
+                prompt_count = raw_total
+            elif (
+                type(raw_prompt_n) is int
+                and raw_prompt_n >= 0
+                and type(raw_cache_n) is int
+                and raw_cache_n >= 0
+            ):
+                prompt_count = raw_prompt_n + raw_cache_n
+            else:
+                prompt_count = raw_prompt_n
         output_count = usage.get("completion_tokens")
         if output_count is None:
             output_count = timings.get("predicted_n")
@@ -4678,6 +7560,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ("tool_call_count", len(tool_calls) if tool_calls else None),
             ("logprobs_tokens", len(lp_content) if isinstance(lp_content, list) else None),
             ("empty_length_recovered", True if repaired else None),
+            ("empty_length_fallback_note", True if used_empty_length_fallback else None),
         ) if value is not None}
         # The public activity projection retains summary, while the owning
         # span also gets structured measurements. Never attach response text.
@@ -4709,6 +7592,232 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         )
         default_registry().observe_inference(PROVIDER_ID, telemetry)
         return response
+
+    def _validate_batch_request(
+        self,
+        request: ModelRequest,
+        settings: SonderInferenceConfig,
+    ) -> None:
+        """Non-dispatching pre-admission validation for one batch item."""
+        if (
+            not isinstance(request, ModelRequest)
+            or not isinstance(request.prompt, str)
+            or request.stream
+        ):
+            raise InvalidInput("model batch requires nonempty non-streaming ModelRequests")
+        if request.options is not None and not isinstance(request.options, Mapping):
+            raise InvalidInput("model batch request options must be a mapping")
+        if request.history is not None and (
+            not isinstance(request.history, Sequence)
+            or isinstance(request.history, (str, bytes))
+        ):
+            raise InvalidInput("model batch request history must be a sequence")
+        options = dict(request.options or {})
+        self._validate_cache_retention_options(options, request.routing_metadata)
+        model = self.select_model(request, settings)
+        from ...domain.reasoning_effort import check_effort as _check_effort
+
+        raw_think = options.get("think")
+        if raw_think is not None and not isinstance(raw_think, bool):
+            raise InvalidInput("option 'think' must be a boolean")
+        raw_effort = options.get("reasoning_effort")
+        if raw_effort is not None:
+            _check_effort(raw_effort)
+
+        if self._request_uses_fim_options(request):
+            if (
+                (request.system or "").strip()
+                or request.history
+                or any(
+                    options.get(key) not in (None, False, "", [], {})
+                    for key in (
+                        "images",
+                        "tools",
+                        "tool_choice",
+                        "response_format",
+                        "logprobs",
+                        "top_logprobs",
+                    )
+                )
+            ):
+                raise InvalidInput(
+                    "FIM options ('input_prefix'/'input_suffix'/'input_extra') cannot be combined "
+                    "with system prompts, chat history, tools, images, response_format, or logprobs"
+                )
+            raw_prefix = options.pop("input_prefix", "")
+            raw_suffix = options.pop("input_suffix", "")
+            raw_extra = options.pop("input_extra", ())
+            prompt_tail = request.prompt
+            if (
+                not isinstance(raw_prefix, str)
+                or not isinstance(raw_suffix, str)
+                or not isinstance(prompt_tail, str)
+            ):
+                raise InvalidInput("FIM input_prefix, input_suffix, and prompt must be strings")
+            if "\x00" in raw_prefix or "\x00" in raw_suffix or "\x00" in prompt_tail:
+                raise InvalidInput("FIM text must not contain NUL bytes")
+            if (
+                len(raw_prefix) > MAX_INFILL_AFFIX_CHARS
+                or len(raw_suffix) > MAX_INFILL_AFFIX_CHARS
+                or len(prompt_tail) > MAX_INFILL_AFFIX_CHARS
+            ):
+                raise InvalidInput(
+                    "FIM prefix and suffix are each limited to %d characters"
+                    % MAX_INFILL_AFFIX_CHARS
+                )
+            if not (raw_prefix + prompt_tail).strip() and not raw_suffix.strip():
+                raise InvalidInput(
+                    "FIM request needs a non-empty input_prefix, prompt, or input_suffix"
+                )
+            try:
+                extra = normalize_infill_extra(raw_extra)
+            except ValueError as exc:
+                raise InvalidInput(str(exc)) from None
+            for transient_key in (
+                "cancel_token",
+                "cancel_event",
+                "think",
+                "reasoning_effort",
+                "model",
+                "prompt_cache_key",
+                "no_cache_retain",
+                "cache_prompt",
+                "approx_tokens",
+                "adapter",
+                "lora",
+                "images",
+                "tools",
+                "tool_choice",
+                "response_format",
+                "logprobs",
+                "top_logprobs",
+            ):
+                options.pop(transient_key, None)
+            forwarded = self._payload_options(options)
+            preview: dict[str, object] = {
+                "model": model,
+                "input_prefix": raw_prefix,
+                "input_suffix": raw_suffix,
+                "extra": [dict(item) for item in extra],
+                **forwarded,
+            }
+        else:
+            if (
+                not request.prompt.strip()
+                and not self._history_ends_with_tool(request)
+                and not options.get("images")
+            ):
+                raise InvalidInput("model batch requires nonempty non-streaming ModelRequests")
+            try:
+                messages = self._build_messages(request)
+            except TypeError as exc:
+                raise InvalidInput("model batch request history is invalid") from exc
+            options.pop("images", None)
+            options.pop("think", None)
+            options.pop("reasoning_effort", None)
+            raw_tools = options.pop("tools", None)
+            raw_tool_choice = options.pop("tool_choice", None)
+            raw_response_format = options.pop("response_format", None)
+            raw_logprobs = options.pop("logprobs", None)
+            raw_top_logprobs = options.pop("top_logprobs", None)
+            options.pop("cancel_token", None)
+            options.pop("cancel_event", None)
+            options.pop("no_cache_retain", None)
+            options.pop("cache_prompt", None)
+            options.pop("prompt_cache_key", None)
+            tools = _normalize_tools(raw_tools)
+            tool_choice = _normalize_tool_choice(raw_tool_choice, tools)
+            response_format = _normalize_response_format(raw_response_format)
+            logprobs, top_logprobs = _normalize_logprobs_options(raw_logprobs, raw_top_logprobs)
+            forwarded = self._payload_options(options)
+            preview = {
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "response_format": response_format,
+                "logprobs": logprobs,
+                "top_logprobs": top_logprobs,
+                **forwarded,
+            }
+
+        try:
+            json.dumps(preview, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise InvalidInput("invalid sonder-inference batch request configuration") from exc
+
+    def generate_batch(
+        self,
+        requests: Sequence[ModelRequest],
+        context: OperationContext,
+        *,
+        max_workers: int = 2,
+    ) -> tuple[ModelBatchOutcome, ...]:
+        """Coalesce same-model shared-prefix requests contiguously while preserving caller index order."""
+        if type(max_workers) is not int or not 1 <= max_workers <= MAX_BATCH_WORKERS:
+            raise InvalidInput("model batch max_workers must be an integer from 1 to 8")
+        if (
+            not isinstance(requests, Sequence)
+            or isinstance(requests, (str, bytes))
+            or len(requests) > MAX_BATCH_REQUESTS
+        ):
+            raise InvalidInput("model batch requires a finite sequence of at most 64 requests")
+        items = tuple(islice(iter(requests), MAX_BATCH_REQUESTS + 1))
+        if len(items) > MAX_BATCH_REQUESTS:
+            raise InvalidInput("model batch exceeds 64 requests")
+        if not items:
+            empty_plan = plan_model_request_batch((), scope=context.principal_id)
+            diag = empty_plan.diagnostics()
+            with self._lock:
+                self._last_batch_coalescing = dict(diag)
+            global _PROCESS_GATEWAY_OBSERVED, _PROCESS_LAST_BATCH_COALESCING
+            with _PROCESS_COALESCING_LOCK:
+                _PROCESS_GATEWAY_OBSERVED = True
+                _PROCESS_LAST_BATCH_COALESCING = dict(diag)
+            self._call.batch_coalescing = dict(diag)
+            return ()
+
+        settings = self.settings()
+        for item in items:
+            self._validate_batch_request(item, settings)
+
+        plan = plan_model_request_batch(
+            items,
+            select_model=lambda req: self.select_model(req, settings),
+            scope=context.principal_id,
+        )
+        conv_key = _conversation_key(context)
+        prepared: list[ModelRequest] = []
+        for idx, req in enumerate(items):
+            derived_key = plan.item_cache_keys[idx]
+            raw_opts = req.options if isinstance(req.options, Mapping) else {}
+            if (
+                derived_key is not None
+                and not request_disables_cache_retention(req)
+                and raw_opts.get("prompt_cache_key") is None
+                and conv_key is None
+            ):
+                merged_opts = dict(raw_opts)
+                merged_opts["prompt_cache_key"] = derived_key
+                prepared.append(replace(req, options=merged_opts))
+            else:
+                prepared.append(req)
+
+        outcomes, effective_plan = generate_batch_with_plan(
+            self,
+            tuple(prepared),
+            context,
+            max_workers=max_workers,
+            plan=plan,
+        )
+        diag = effective_plan.diagnostics()
+        with self._lock:
+            self._last_batch_coalescing = dict(diag)
+        with _PROCESS_COALESCING_LOCK:
+            _PROCESS_GATEWAY_OBSERVED = True
+            _PROCESS_LAST_BATCH_COALESCING = dict(diag)
+        self._call.batch_coalescing = dict(diag)
+        return outcomes
 
     # -- embed & rerank ----------------------------------------------------
 
@@ -5125,6 +8234,235 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ),
         )
 
+    def _post_infill_v1_with_legacy_fallback(
+        self,
+        body: dict[str, object],
+        cfg: OpenAICompatibleConfig,
+        timeout: float,
+        *,
+        context: OperationContext,
+    ) -> tuple[dict[str, object], str]:
+        """POST ``/v1/infill``, falling back to ``/infill`` only on 404/405/501."""
+        try:
+            data = self._post(V1_INFILL_PATH, body, cfg, timeout, context=context)
+            return data, V1_INFILL_PATH
+        except InvalidInput as exc:
+            http_code = getattr(exc.__cause__, "code", None)
+            if http_code not in (404, 405, 501):
+                raise
+        self._check_liveness(context, phase="before /infill fallback")
+        data = self._post(INFILL_PATH, body, cfg, timeout, context=context)
+        return data, INFILL_PATH
+
+    def _generate_fim_here(self, request: ModelRequest, context: OperationContext) -> ModelResponse:
+        """Route ``ModelRequest`` carrying ``input_prefix``/``input_suffix`` to ``/v1/infill``."""
+        options = dict(request.options or {})
+        if (
+            (request.system or "").strip()
+            or request.history
+            or any(
+                options.get(key) not in (None, False, "", [], {})
+                for key in (
+                    "images",
+                    "tools",
+                    "tool_choice",
+                    "response_format",
+                    "logprobs",
+                    "top_logprobs",
+                )
+            )
+        ):
+            raise InvalidInput(
+                "FIM options ('input_prefix'/'input_suffix'/'input_extra') cannot be combined "
+                "with system prompts, chat history, tools, images, response_format, or logprobs"
+            )
+        raw_prefix = options.pop("input_prefix", "")
+        raw_suffix = options.pop("input_suffix", "")
+        raw_extra = options.pop("input_extra", ())
+        prompt_tail = "" if request.prompt is None else request.prompt
+        if (
+            not isinstance(raw_prefix, str)
+            or not isinstance(raw_suffix, str)
+            or not isinstance(prompt_tail, str)
+        ):
+            raise InvalidInput("FIM input_prefix, input_suffix, and prompt must be strings")
+        if "\x00" in raw_prefix or "\x00" in raw_suffix or "\x00" in prompt_tail:
+            raise InvalidInput("FIM text must not contain NUL bytes")
+        if (
+            len(raw_prefix) > MAX_INFILL_AFFIX_CHARS
+            or len(raw_suffix) > MAX_INFILL_AFFIX_CHARS
+            or len(prompt_tail) > MAX_INFILL_AFFIX_CHARS
+        ):
+            raise InvalidInput(
+                "FIM prefix and suffix are each limited to %d characters" % MAX_INFILL_AFFIX_CHARS
+            )
+        if not (raw_prefix + prompt_tail).strip() and not raw_suffix.strip():
+            raise InvalidInput("FIM request needs a non-empty input_prefix, prompt, or input_suffix")
+        try:
+            extra = normalize_infill_extra(raw_extra)
+        except ValueError as exc:
+            raise InvalidInput(str(exc)) from None
+
+        no_retain, raw_cache_prompt, _explicit_cache_key = self._validate_cache_retention_options(
+            options, request.routing_metadata,
+        )
+        for transient_key in (
+            "cancel_token",
+            "cancel_event",
+            "think",
+            "reasoning_effort",
+            "model",
+            "prompt_cache_key",
+            "no_cache_retain",
+            "cache_prompt",
+            "approx_tokens",
+            "adapter",
+            "lora",
+            "images",
+            "tools",
+            "tool_choice",
+            "response_format",
+            "logprobs",
+            "top_logprobs",
+        ):
+            options.pop(transient_key, None)
+
+        settings = self.settings()
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=settings.model,
+        )
+        self._enforce_consent(cfg, context)
+        timeout = self._call_timeout(settings, context)
+        model = self.select_model(request, settings)
+        explicit_raw = (request.options or {}).get("model")
+        explicit_model = (
+            None if explicit_raw is None or is_stable_alias(explicit_raw) else model
+        )
+        forwarded = self._payload_options(options)
+        payload: dict[str, object] = {
+            "model": model,
+            "input_prefix": raw_prefix,
+            "input_suffix": raw_suffix,
+            "stream": False,
+            **forwarded,
+        }
+        if prompt_tail:
+            payload["prompt"] = prompt_tail
+        if extra:
+            payload["input_extra"] = [
+                {"filename": str(item["filename"]), "text": str(item["text"])}
+                for item in extra
+            ]
+        if "max_tokens" in payload and "n_predict" not in payload:
+            payload["n_predict"] = payload["max_tokens"]
+        if no_retain:
+            payload["cache_prompt"] = False
+        elif raw_cache_prompt is not None:
+            payload["cache_prompt"] = raw_cache_prompt
+
+        self._call.settings = settings
+        snap = self._require_operation_snapshot(
+            settings, timeout, context, model=model, explicit_model=explicit_model,
+        )
+        self._check_liveness(context, phase="before infill call")
+        self._enforce_remote_model_consent(snap.document, model, context)
+        if not fim_supported(snap.document, model=model):
+            raise UnsupportedProviderFeature(
+                "code infill is not supported by sonder-inference at %s "
+                "(endpoint does not advertise the 'fim' capability for %r); bind a "
+                "FIM-capable model to the %r tier"
+                % (settings.display_base_url, model, request.tier or "code")
+            )
+        if explicit_model is not None and model != DEFAULT_MODEL and not self._serves(snap, model):
+            raise DependencyUnavailable(
+                "sonder-inference at %s does not serve requested infill model %r"
+                % (settings.display_base_url, model)
+            )
+        tune_request(payload, None, snap.document, self._env)
+        payload.pop("chat_template_kwargs", None)
+        started = time.monotonic()
+        with trust_scope(settings.ca_bundle), _force_no_capture_scope(no_retain):
+            data, used_path = self._post_infill_v1_with_legacy_fallback(
+                payload, cfg, timeout, context=context,
+            )
+        self._check_liveness(context, phase="during infill call")
+        served = self._check_served_model(
+            data, explicit_model=explicit_model, operation="infill",
+        )
+        parsed = parse_infill_response(data, served=served, endpoint=used_path)
+        si_meta = parse_si_meta(data)
+        self._si_warnings.report(si_meta)
+        timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        measured = _response_timings(timings, usage)
+        prompt_count = data.get("tokens_evaluated")
+        if prompt_count is None:
+            prompt_count = usage.get("prompt_tokens", timings.get("prompt_n"))
+        output_count = data.get("tokens_predicted")
+        if output_count is None:
+            output_count = usage.get("completion_tokens", timings.get("predicted_n"))
+        synthetic_usage = dict(usage)
+        if isinstance(prompt_count, int) and "prompt_tokens" not in synthetic_usage:
+            synthetic_usage["prompt_tokens"] = prompt_count
+        if isinstance(output_count, int) and "completion_tokens" not in synthetic_usage:
+            synthetic_usage["completion_tokens"] = output_count
+        telemetry = from_openai_compatible(
+            {**data, "timings": timings, "usage": synthetic_usage},
+            with_usage=bool(synthetic_usage),
+        )
+        finish: str | None = None
+        if parsed.finish_reason == "limit":
+            finish = "length"
+        elif parsed.finish_reason in ("eos", "stop"):
+            finish = "stop"
+        elif parsed.finish_reason in ("length", "content_filter"):
+            finish = parsed.finish_reason
+        self._call.response_meta = {
+            key: value
+            for key, value in (
+                ("endpoint", used_path),
+                ("finish_reason", finish),
+                ("done_reason", finish),
+                ("timings", measured),
+            )
+            if value is not None
+        }
+        activity_tracker.record_event(
+            "infill_outcome",
+            provider=PROVIDER_ID,
+            summary=json.dumps(
+                {
+                    "model": served,
+                    "endpoint": used_path,
+                    "chars": len(parsed.text),
+                    "finish_reason": parsed.finish_reason,
+                },
+                sort_keys=True,
+            ),
+            model=served,
+            endpoint=used_path,
+            chars=len(parsed.text),
+        )
+        if si_meta is not None:
+            if si_meta.request_id is not None:
+                self._call.response_meta["upstream_request_id"] = si_meta.request_id
+            if si_meta.counts_from_backend is not None:
+                self._call.response_meta["token_counts_from_backend"] = si_meta.counts_from_backend
+        response = SonderInferenceResponse(
+            text=parsed.text,
+            model=served,
+            tier=request.tier or PROVIDER_ID,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            tokens_in=optional_token_count(prompt_count, "prompt token count"),
+            tokens_out=optional_token_count(output_count, "completion token count"),
+            telemetry=telemetry,
+            timings=measured,
+            finish_reason=finish,
+            upstream_request_id=si_meta.request_id if si_meta is not None else None,
+        )
+        default_registry().observe_inference(PROVIDER_ID, telemetry)
+        return response
+
     def _infill_here(
         self,
         request: CodeInfillRequest,
@@ -5144,6 +8482,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             settings, timeout, context, model=model, explicit_model=explicit_model,
         )
         self._check_liveness(context, phase="before infill call")
+        self._enforce_remote_model_consent(snap.document, model, context)
         if not fim_supported(snap.document, model=model):
             raise UnsupportedProviderFeature(
                 "code infill is not supported by sonder-inference at %s "
@@ -5156,37 +8495,61 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 "sonder-inference at %s does not serve requested infill model %r"
                 % (settings.display_base_url, model)
             )
-        body = build_completions_payload(
-            model, request.prefix, request.suffix, max_tokens=request.max_tokens,
-            temperature=request.temperature, stop=request.stop,
-        )
-        tune_request(body, None, snap.document, self._env)
-        with trust_scope(settings.ca_bundle):
-            try:
-                data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
-            except InvalidInput as exc:
-                # Only a refusal that names the suffix field means "no FIM on
-                # /v1/completions"; any other 400 is the caller's own error.
-                if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
-                    raise
-                self._check_liveness(context, phase="before infill fallback")
-                fallback = build_infill_payload(
-                    model, request.prefix, request.suffix, max_tokens=request.max_tokens,
-                    temperature=request.temperature, stop=request.stop,
+        if request.prefer_infill_endpoint or bool(request.extra):
+            infill_body = build_infill_payload(
+                model,
+                request.prefix,
+                request.suffix,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                stop=request.stop,
+                extra=request.extra,
+            )
+            tune_request(infill_body, None, snap.document, self._env)
+            infill_body.pop("chat_template_kwargs", None)
+            with trust_scope(settings.ca_bundle):
+                infill_data, used_path = self._post_infill_v1_with_legacy_fallback(
+                    infill_body, cfg, timeout, context=context,
                 )
-                tune_request(fallback, None, snap.document, self._env)
-                fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
-                self._check_liveness(context, phase="during infill call")
-                fallback_served = self._check_served_model(
-                    fallback_data, explicit_model=explicit_model, operation="infill",
-                )
-                result = parse_infill_response(fallback_data, served=fallback_served)
-            else:
-                self._check_liveness(context, phase="during infill call")
-                served = self._check_served_model(
-                    data, explicit_model=explicit_model, operation="infill",
-                )
-                result = parse_completions_response(data, served=served)
+            self._check_liveness(context, phase="during infill call")
+            infill_served = self._check_served_model(
+                infill_data, explicit_model=explicit_model, operation="infill",
+            )
+            result = parse_infill_response(
+                infill_data, served=infill_served, endpoint=used_path,
+            )
+        else:
+            body = build_completions_payload(
+                model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                temperature=request.temperature, stop=request.stop,
+            )
+            tune_request(body, None, snap.document, self._env)
+            with trust_scope(settings.ca_bundle):
+                try:
+                    data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
+                except InvalidInput as exc:
+                    # Only a refusal that names the suffix field means "no FIM on
+                    # /v1/completions"; any other 400 is the caller's own error.
+                    if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
+                        raise
+                    self._check_liveness(context, phase="before infill fallback")
+                    fallback = build_infill_payload(
+                        model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                        temperature=request.temperature, stop=request.stop,
+                    )
+                    tune_request(fallback, None, snap.document, self._env)
+                    fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
+                    self._check_liveness(context, phase="during infill call")
+                    fallback_served = self._check_served_model(
+                        fallback_data, explicit_model=explicit_model, operation="infill",
+                    )
+                    result = parse_infill_response(fallback_data, served=fallback_served)
+                else:
+                    self._check_liveness(context, phase="during infill call")
+                    served = self._check_served_model(
+                        data, explicit_model=explicit_model, operation="infill",
+                    )
+                    result = parse_completions_response(data, served=served)
         activity_tracker.record_event(
             "infill_outcome",
             provider=PROVIDER_ID,
@@ -5203,19 +8566,49 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
     def infill(
         self,
-        request: CodeInfillRequest,
+        request: CodeInfillRequest | None = None,
         context: OperationContext | None = None,
+        *,
+        input_prefix: str | None = None,
+        input_suffix: str | None = None,
+        input_extra: Sequence[Mapping[str, str]] = (),
+        max_tokens: int = DEFAULT_INFILL_MAX_TOKENS,
+        temperature: float | None = None,
+        stop: Sequence[str] = (),
+        model: str | None = None,
+        tier: str = DEFAULT_INFILL_TIER,
+        prefer_infill_endpoint: bool = False,
     ) -> CodeInfillResponse:
-        """Fill the middle between ``request.prefix`` and ``request.suffix``.
+        """Fill the middle between ``prefix`` and ``suffix``.
 
-        Capability-gated: the bound model (explicit ``request.model``, else the
-        ``request.tier`` model) must be served by an endpoint that advertises
-        ``fim``.  Posts ``/v1/completions`` with ``suffix``; when the server
-        refuses that field it retries once on ``/infill``.  Never falls back to
-        another model.
+        Accepts either a :class:`CodeInfillRequest` or direct keyword arguments
+        (``input_prefix`` / ``input_suffix`` / ``input_extra``), which route
+        first-class to ``POST /v1/infill`` (falling back to ``/infill`` on
+        404/405/501) so multi-file ``input_extra`` and FIM boundary tokens are
+        assembled natively by ``sonder-infer`` rather than BPE-split under
+        ``/v1/completions`` ``parse_special=false``.
         """
-        if not isinstance(request, CodeInfillRequest):
+        if request is None and (input_prefix is not None or input_suffix is not None):
+            if isinstance(stop, (str, bytes)) or not isinstance(stop, Sequence):
+                raise InvalidInput("sonder-inference infill stop must be a sequence of strings")
+            try:
+                request = CodeInfillRequest(
+                    prefix="" if input_prefix is None else input_prefix,
+                    suffix="" if input_suffix is None else input_suffix,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    stop=tuple(stop),
+                    model=model,
+                    tier=tier,
+                    extra=tuple(input_extra) if isinstance(input_extra, Sequence) and not isinstance(input_extra, (str, bytes, bytearray)) else input_extra,  # type: ignore[arg-type]
+                    prefer_infill_endpoint=True,
+                )
+            except ValueError as exc:
+                raise InvalidInput(str(exc)) from None
+        elif not isinstance(request, CodeInfillRequest):
             raise InvalidInput("sonder-inference infill requires a CodeInfillRequest")
+        elif prefer_infill_endpoint and not request.prefer_infill_endpoint:
+            request = replace(request, prefer_infill_endpoint=True)
         resolved_context = (
             context
             if context is not None
@@ -5246,6 +8639,10 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
     "DETOKENIZE_PATH",
+    "KV_PREFIX_INSPECT_PATH",
+    "KV_PREFIX_REVOKE_PATH",
+    "KV_PREFIX_REVOKE_TIMEOUT_SECONDS",
+    "W2_REPACK_PLAN_PATH",
     "DETOKENIZE_TIMEOUT_SECONDS",
     "EMBEDDING_MARKERS",
     "FIM_MARKERS",
@@ -5290,17 +8687,39 @@ __all__ = [
     "direct_get_transport",
     "direct_post_transport",
     "embeddings_supported",
+    "fetch_loopback_json_health",
     "fim_supported",
+    "get_process_gateway_coalescing",
     "is_loopback_url",
+    "reset_process_gateway_coalescing_for_tests",
     "logprobs_supported",
     "native_tools_supported",
     "normalize_base_url",
+    "BatchPlannerEstimatorProjection",
+    "ConcurrentSpecCostGateProjection",
+    "FusedQ4CpuMoeProjection",
+    "parse_batch_planner_estimator",
+    "parse_batch_planner_preemption",
+    "parse_concurrent_spec_cost_gate",
+    "parse_cplm_max_pointer_key_bytes",
+    "parse_cplm_q8_projection_bytes",
+    "parse_cplm_resident_payload_bytes",
+    "parse_fused_q4_cpu_moe_swiglu",
+    "parse_fused_q8_lm_head",
+    "parse_model_footprints",
+    "parse_moe_routing_truncation",
     "parse_node_health_baselines",
+    "parse_prefix_coalescer",
     "parse_private_workers",
+    "parse_tree_draft_verify",
+    "PrefixCoalescerProjection",
+    "project_moe_routing_event",
     "read_ready_file",
     "rerank_supported",
     "resolve_api_key",
     "si_auth_headers",
     "structured_output_supported",
+    "summarize_decode_telemetry",
+    "TreeDraftVerifyProjection",
     "trust_scope",
 ]

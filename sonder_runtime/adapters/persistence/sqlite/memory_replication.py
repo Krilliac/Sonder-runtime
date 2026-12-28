@@ -679,6 +679,20 @@ class SQLiteMemoryReplicationJournal:
             connection.commit()
             return len(rows)
 
+    def compact_acknowledged_history(
+        self,
+        before_sequence: int,
+        *,
+        retain_tombstones: bool = True,
+        limit: int = _MAX_PRUNE_ROWS,
+    ) -> int:
+        """Compact acknowledged replication history strictly before ``before_sequence``."""
+        return self.prune_before(
+            before_sequence,
+            retain_tombstones=retain_tombstones,
+            limit=limit,
+        )
+
 
 __all__ = [
     "MEMORY_REPLICATION_DDL",

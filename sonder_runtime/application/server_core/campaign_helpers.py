@@ -3,9 +3,71 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping, Sequence
 
+from ...domain.routing.prefix_locality import (
+    PrefixCoalescingItem,
+    PrefixCoalescingPlan,
+    plan_prefix_coalesced_batch,
+)
+
 SUPPORTED_CAMPAIGN_LANGUAGES = frozenset(
     {"python", "javascript", "powershell", "cpp", "csharp"}
 )
+
+
+def plan_parallel_candidates(
+    prompt: str,
+    variants: int,
+    *,
+    system: str,
+    model: str = "",
+    no_cache_retain: bool = False,
+    scope: str = "",
+) -> PrefixCoalescingPlan:
+    """Plan shared-prefix coalescing for ``parallel_generate_run`` candidate variants."""
+    count = max(0, int(variants))
+    items = [
+        PrefixCoalescingItem(
+            index=i,
+            model=model,
+            system=system,
+            prompt=(
+                "%s\n\nGenerate candidate %d of %d. Use a distinct implementation strategy "
+                "if there is a reasonable alternative." % (prompt, i + 1, count)
+            ),
+            no_cache_retain=no_cache_retain,
+        )
+        for i in range(count)
+    ]
+    return plan_prefix_coalesced_batch(items, scope=scope)
+
+
+def plan_parallel_language_candidates(
+    prompt: str,
+    jobs: Sequence[tuple[str, int]],
+    *,
+    model: str = "",
+    no_cache_retain: bool = False,
+    scope: str = "",
+) -> PrefixCoalescingPlan:
+    """Plan prefix-contiguous dispatch across ``(language, variant)`` jobs."""
+    items = [
+        PrefixCoalescingItem(
+            index=idx,
+            model=model,
+            system=(
+                "Return one complete runnable %s program in a single ```%s code block. "
+                "No prose outside the code block. Avoid interactive input and unbounded loops."
+                % (lang, lang)
+            ),
+            prompt=(
+                "%s\n\nGenerate %s candidate %d. It must compile and terminate quickly."
+                % (prompt, lang, variant)
+            ),
+            no_cache_retain=no_cache_retain,
+        )
+        for idx, (lang, variant) in enumerate(jobs)
+    ]
+    return plan_prefix_coalesced_batch(items, scope=scope)
 
 
 def plan_language_jobs(

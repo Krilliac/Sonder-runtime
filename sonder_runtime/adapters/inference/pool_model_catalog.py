@@ -238,3 +238,47 @@ def pool_model_capabilities(pool: Any) -> dict[str, dict[str, Any]]:
                 if entry["active_billions"] is None:
                     entry["active_billions"] = float(active_val)
     return aggregated
+
+
+def cached_model_capability_lines(pool: Any, *, limit: int = 12) -> list[str]:
+    """Summarize cached healthy-worker capabilities without network I/O or raw origins."""
+    import unicodedata
+
+    if not getattr(pool, "enabled", False):
+        return []
+    try:
+        caps = pool_model_capabilities(pool)
+    except Exception:  # noqa: BLE001 - diagnostics must stay resilient
+        return []
+    if not caps:
+        return []
+    sorted_names = sorted(caps)
+    shown = sorted_names[: max(1, int(limit))]
+    out = ["  cached model capabilities (healthy snapshots only):"]
+    for model_name in shown:
+        safe_name = "".join(
+            " " if unicodedata.category(ch) in ("Zl", "Zp") else ch
+            for ch in str(model_name)
+            if unicodedata.category(ch) not in ("Cc", "Cf")
+        )
+        entry = caps[model_name]
+        origins_count = len(entry.get("origins") or ())
+        resident_count = len(entry.get("resident_origins") or ())
+        max_ctx = entry.get("max_context")
+        ctx_label = str(max_ctx) if isinstance(max_ctx, int) and not isinstance(max_ctx, bool) else "unknown"
+        tools_val = entry.get("supports_tools")
+        tools_label = "yes" if tools_val is True else ("no" if tools_val is False else "unknown")
+        active_val = entry.get("active_billions")
+        active_label = (
+            ("%.1fB" % float(active_val))
+            if isinstance(active_val, (int, float)) and not isinstance(active_val, bool)
+            else "unknown"
+        )
+        out.append(
+            "    %s: origins=%d resident=%d max_context=%s tools=%s active=%s (cached)"
+            % (safe_name, origins_count, resident_count, ctx_label, tools_label, active_label)
+        )
+    omitted = len(sorted_names) - len(shown)
+    if omitted > 0:
+        out.append("    (+%d more cached model(s))" % omitted)
+    return out

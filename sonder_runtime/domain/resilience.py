@@ -107,10 +107,30 @@ def classify_tool_failure(tool_name: str, error_text: str) -> str:
 
 # --- 2. Safe multi-stage tool-argument repair --------------------------------
 
-_FENCE_STRIP_RE = re.compile(r"^\s*```(?:json|python|js)?\s*\r?\n(.*?)\r?\n```\s*$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_TAGS = frozenset({"", "json", "python", "js"})
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 MAX_TOOL_ARGUMENT_CHARS = 65_536
 MAX_TOOL_ARGUMENT_DEPTH = 32
+
+
+def _strip_markdown_code_fence(text: str) -> str | None:
+    """Strip one outer markdown code fence in strict O(n) time without regex."""
+    s = text.strip()
+    if len(s) < 7 or not s.startswith("```") or not s.endswith("```"):
+        return None
+    first_nl = s.find("\n")
+    if first_nl == -1:
+        return None
+    header = s[3:first_nl].rstrip("\r").strip().lower()
+    if header not in _CODE_FENCE_TAGS:
+        return None
+    close_start = len(s) - 3
+    if close_start <= first_nl + 1 or s[close_start - 1] != "\n":
+        return None
+    inner = s[first_nl + 1 : close_start - 1]
+    if inner.endswith("\r"):
+        inner = inner[:-1]
+    return inner
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -200,9 +220,9 @@ def repair_tool_arguments(
         pass
 
     candidate = text
-    fence_match = _FENCE_STRIP_RE.match(candidate)
-    if fence_match:
-        candidate = fence_match.group(1).strip()
+    fence_inner = _strip_markdown_code_fence(candidate)
+    if fence_inner is not None:
+        candidate = fence_inner.strip()
 
     # Extract outermost {...} if model wrapped JSON in prose
     first_brace = candidate.find("{")
@@ -241,6 +261,9 @@ _COMMON_TOOL_ALIASES: dict[str, str] = {
     "cat": "file_read",
     "view_file": "file_read",
     "read_lines": "file_read_range",
+    "view_range": "file_read_range",
+    "git_status": "repo_status",
+    "git_diff": "repo_diff",
     "write_file": "file_write",
     "create_file": "file_write",
     "edit_file": "file_edit",
@@ -249,17 +272,21 @@ _COMMON_TOOL_ALIASES: dict[str, str] = {
     "list_dir": "directory_tree",
     "ls": "directory_tree",
     "find_files": "file_find",
+    "find": "file_find",
     "glob": "file_find",
     "grep": "text_search",
+    "search": "text_search",
     "search_text": "text_search",
     "search_code": "text_search",
     "rg": "text_search",
+    "ripgrep": "text_search",
     "run_python": "run_code",
     "execute_code": "run_code",
     "eval_code": "run_code",
     "python": "run_code",
     "run_tests": "test_run",
     "pytest": "test_run",
+    "math": "math_eval",
     "calc": "math_eval",
     "calculate": "math_eval",
     "calculator": "math_eval",
@@ -300,6 +327,18 @@ _COMMON_TOOL_ALIASES: dict[str, str] = {
     "figure_out_tool": "learn_tool",
     "search_memory": "memory_search",
     "search_tools": "tool_search",
+    "read": "file_read",
+    "edit": "file_edit",
+    "tests": "test_run",
+    "run": "run_code",
+    "shell": "run_code",
+    "doc_search": "docs",
+    "search_docs": "docs",
+    "get_time": "clock_now",
+    "time_now": "clock_now",
+    "datetime_now": "clock_now",
+    "current_time": "clock_now",
+    "think_step": "generate_thinking",
 }
 
 
@@ -600,7 +639,10 @@ class CircuitBreaker:
     def snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            open_keys = {k: round(v - now, 1) for k, v in self._opened_until.items() if v > now}
+            expired = [k for k, v in self._opened_until.items() if v <= now]
+            for k in expired:
+                self._opened_until.pop(k, None)
+            open_keys = {k: round(v - now, 1) for k, v in self._opened_until.items()}
             return {"open_circuits": open_keys, "tracked_failures": dict(self._failures)}
 
 

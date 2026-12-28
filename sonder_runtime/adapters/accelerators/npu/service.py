@@ -119,6 +119,15 @@ if "_SERVICE_FALLBACKS" not in globals():
     _SERVICE_FALLBACKS = {}
 if "_FALLBACK_LOCAL" not in globals():
     _FALLBACK_LOCAL = threading.local()
+if "_STARTUP_WARMUP" not in globals():
+    _STARTUP_WARMUP = {
+        "attempted": False,
+        "state": "not_attempted",
+        "error_category": "",
+        "targets": 0,
+        "config_signature": None,
+        "generation": 0,
+    }
 
 # Promoting routing to prefer is an operator decision; these thresholds only
 # gate the ADVISORY that live evidence supports it. The ledger survives
@@ -145,6 +154,14 @@ def reset_for_tests():
         )
         _SERVICE_FALLBACKS.clear()
         _FALLBACK_LOCAL.pending = {}
+        _STARTUP_WARMUP.update(
+            attempted=False,
+            state="not_attempted",
+            error_category="",
+            targets=0,
+            config_signature=None,
+            generation=0,
+        )
 
 
 def _ledger_path() -> str:
@@ -1101,6 +1118,12 @@ def status(probe=False) -> dict:
     )
     with _STATE_LOCK:
         shadow = dict(_SHADOW)
+        warmup = {
+            "attempted": bool(_STARTUP_WARMUP.get("attempted")),
+            "state": str(_STARTUP_WARMUP.get("state") or "not_attempted"),
+            "error_category": str(_STARTUP_WARMUP.get("error_category") or ""),
+            "targets": int(_STARTUP_WARMUP.get("targets") or 0),
+        }
     fallback_status = _fallback_status(modes, broker_status)
     return {
         "modes": modes,
@@ -1119,9 +1142,21 @@ def status(probe=False) -> dict:
             "embedding": _manifest_summary(active["embedding"]),
         },
         "shadow": shadow,
+        "warmup": warmup,
         "broker": broker_status,
         "fallback_projection": fallback_status,
     }
+
+
+def cached_warmup_status() -> dict:
+    """Return cached startup warmup state without probing hardware or spawning workers."""
+    with _STATE_LOCK:
+        return {
+            "attempted": bool(_STARTUP_WARMUP.get("attempted")),
+            "state": str(_STARTUP_WARMUP.get("state") or "not_attempted"),
+            "error_category": str(_STARTUP_WARMUP.get("error_category") or ""),
+            "targets": int(_STARTUP_WARMUP.get("targets") or 0),
+        }
 
 
 def fallback_projection(state=None) -> dict:
@@ -1320,22 +1355,98 @@ def format_status(state=None) -> str:
     return "\n".join(lines)
 
 
-def warm_if_enabled():
-    """Best-effort warmup trigger used by explicit probes; never blocks."""
+def warm_if_enabled(*, once_per_config: bool = False):
+    """Best-effort warmup trigger used at startup and explicit probes; never blocks."""
     policy = _policy()
-    if all(
-        _mode(capability, policy) == "off"
+    enabled_capabilities = tuple(
+        capability
         for capability in runtime_policy.NPU_CAPABILITIES
-    ):
+        if _mode(capability, policy) != "off"
+    )
+    if not enabled_capabilities:
+        with _STATE_LOCK:
+            _STARTUP_WARMUP.update(
+                attempted=True,
+                state="disabled",
+                error_category="",
+                targets=0,
+                config_signature=(),
+            )
         return False
-    targets = [
-        manifest
-        for manifest in (_active("routing"), _active("embedding"))
-        if manifest
-    ]
+    op_for_capability = {"routing": "routing", "embeddings": "embedding"}
+    targets = []
+    for capability in enabled_capabilities:
+        op = op_for_capability.get(capability)
+        if op is None:
+            continue
+        manifest = _active(op)
+        if manifest:
+            targets.append(manifest)
+    config_signature = (
+        tuple(sorted(enabled_capabilities)),
+        tuple(
+            sorted(
+                (str(m.get("operation") or ""), str(m.get("manifest_hash") or ""))
+                for m in targets
+            )
+        ),
+    )
     if not targets:
+        with _STATE_LOCK:
+            generation = int(_STARTUP_WARMUP.get("generation") or 0) + 1
+            _STARTUP_WARMUP.update(
+                attempted=True,
+                state="no_targets",
+                error_category="",
+                targets=0,
+                config_signature=config_signature,
+                generation=generation,
+            )
         return False
+    with _STATE_LOCK:
+        if (
+            once_per_config
+            and _STARTUP_WARMUP.get("attempted")
+            and _STARTUP_WARMUP.get("config_signature") == config_signature
+        ):
+            return _STARTUP_WARMUP.get("state") in ("warming", "started", "ready")
+        generation = int(_STARTUP_WARMUP.get("generation") or 0) + 1
+        _STARTUP_WARMUP.update(
+            attempted=True,
+            state="warming",
+            error_category="",
+            targets=len(targets),
+            config_signature=config_signature,
+            generation=generation,
+        )
     try:
-        return bool(npu_broker.get_broker().ensure_warm(targets))
-    except Exception:
+        ok = bool(npu_broker.get_broker().ensure_warm(targets))
+    except Exception as exc:
+        raw_cat = npu_contract.categorize_error(str(exc))
+        err_cat = "warmup_failed" if not raw_cat or raw_cat == "none" else raw_cat
+        with _STATE_LOCK:
+            if (
+                _STARTUP_WARMUP.get("generation") == generation
+                and _STARTUP_WARMUP.get("config_signature") == config_signature
+            ):
+                _STARTUP_WARMUP.update(
+                    attempted=True,
+                    state="failed",
+                    error_category=err_cat,
+                    targets=len(targets),
+                    config_signature=config_signature,
+                )
         return False
+    with _STATE_LOCK:
+        if (
+            _STARTUP_WARMUP.get("generation") == generation
+            and _STARTUP_WARMUP.get("config_signature") == config_signature
+        ):
+            _STARTUP_WARMUP.update(
+                attempted=True,
+                state="ready" if ok else "failed",
+                error_category="" if ok else "warmup_deferred",
+                targets=len(targets),
+                config_signature=config_signature,
+            )
+    return ok

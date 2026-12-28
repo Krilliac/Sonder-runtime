@@ -777,16 +777,16 @@ def test_m02_07_env_and_sudo_allow_benign_env_assignments(program, args):
     [
         ("/usr/bin/sudo", ["grep", "-i", "x", "f"]),
         ("/usr/bin/sudo", ["apt-get", "install", "-s", "pkg"]),
-        ("/usr/bin/sudo", ["make", "CC=gcc"]),
-        ("/usr/bin/sudo", ["-u", "root", "make", "LD_PRELOAD=x"]),
+        ("/usr/bin/sudo", ["make", "-j4", "TARGET=release"]),
+        ("/usr/bin/sudo", ["-u", "root", "make", "all"]),
         ("/usr/bin/sudo", ["--", "ls", "--login"]),
-        ("/usr/bin/env", ["make", "CC=gcc"]),
-        ("/usr/bin/env", ["-i", "FOO=1", "make", "PATH=/x"]),
-        ("/usr/bin/env", ["--", "make", "CC=gcc"]),
+        ("/usr/bin/env", ["make", "-j4", "TARGET=release"]),
+        ("/usr/bin/env", ["-i", "FOO=1", "make", "all"]),
+        ("/usr/bin/env", ["--", "make", "all"]),
     ],
 )
 def test_m02_07_env_and_sudo_leave_the_inner_command_argv_alone(program, args):
-    """M02-07 review: only the launcher's own prefix is judged, not the command's argv."""
+    """M02-07 review: only the launcher's own prefix is judged for benign inner argv."""
     from sonder_runtime.domain.agents import interpreter_argv
 
     workbench._check_program_guards(program, args)
@@ -795,12 +795,30 @@ def test_m02_07_env_and_sudo_leave_the_inner_command_argv_alone(program, args):
 
 
 @pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/sudo", ["make", "CC=gcc"]),
+        ("/usr/bin/sudo", ["-u", "root", "make", "LD_PRELOAD=x"]),
+        ("/usr/bin/env", ["make", "CC=gcc"]),
+        ("/usr/bin/env", ["-i", "FOO=1", "make", "PATH=/x"]),
+        ("/usr/bin/env", ["--", "make", "CC=gcc"]),
+    ],
+)
+def test_daybreak_2_env_and_sudo_reject_command_bearing_make_overrides(program, args):
+    """Daybreak #2: command-bearing make variable overrides are refused even behind env/sudo."""
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "command_hook"
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "sudo grep -i x f",
         "sudo apt-get install -s pkg",
-        "env make CC=gcc",
-        "sudo make CC=gcc",
+        "env make -j4 TARGET=release",
+        "sudo make -j4 TARGET=release",
     ],
 )
 @pytest.mark.parametrize("is_windows", [False, True])

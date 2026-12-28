@@ -13,6 +13,12 @@
       "summary": "show source provenance, endpoint, session and mode details"
     },
     {
+      "category": "runtime",
+      "name": "/acceleration_status",
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status."
+    },
+    {
       "category": "memory",
       "name": "/accept",
       "risk": "ask",
@@ -117,7 +123,7 @@
     {
       "category": "agents",
       "name": "/agents",
-      "risk": "safe",
+      "risk": "mutation",
       "summary": "Inspect live and recent agent activity."
     },
     {
@@ -1021,6 +1027,12 @@
       "summary": "Show console commands."
     },
     {
+      "category": "diagnostics",
+      "name": "/hooks",
+      "risk": "mutation",
+      "summary": "list, explain, add, or remove lifecycle reprompt hooks"
+    },
+    {
       "category": "runtime",
       "name": "/image",
       "risk": "ask",
@@ -1049,6 +1061,12 @@
       "name": "/improve_function",
       "risk": "execution",
       "summary": "Propose a guarded improvement to ONE function, shown as a diff."
+    },
+    {
+      "category": "diagnostics",
+      "name": "/inspect_kv_prefix_hint",
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable)."
     },
     {
       "category": "filesystem",
@@ -1219,6 +1237,12 @@
       "summary": "Show live master/subagent activity, token estimates, and recent actions."
     },
     {
+      "category": "runtime",
+      "name": "/masterstatus",
+      "risk": "safe",
+      "summary": "show read-only live master/subagent status"
+    },
+    {
       "category": "updates",
       "name": "/mcp",
       "risk": "dangerous",
@@ -1283,6 +1307,12 @@
       "name": "/memory_search",
       "risk": "safe",
       "summary": "Search local lessons, facts, sessions, and recent interactions."
+    },
+    {
+      "category": "diagnostics",
+      "name": "/memorycandidates",
+      "risk": "safe",
+      "summary": "preview pending grounded memory promotion candidates"
     },
     {
       "category": "execution",
@@ -1367,6 +1397,18 @@
       "name": "/new",
       "risk": "safe",
       "summary": "start a fresh conversation thread (forget this chat's history)"
+    },
+    {
+      "category": "diagnostics",
+      "name": "/next",
+      "risk": "mutation",
+      "summary": "list, preview, or run predicted next prompts"
+    },
+    {
+      "category": "diagnostics",
+      "name": "/next_prompt",
+      "risk": "safe",
+      "summary": "Predict ranked, redacted next follow-up prompts from recent turn context."
     },
     {
       "category": "runtime",
@@ -1471,6 +1513,12 @@
       "summary": "show/set active persona (auto = route by tier/prompt)"
     },
     {
+      "category": "diagnostics",
+      "name": "/plan_w2_repack_tier",
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable)."
+    },
+    {
       "category": "memory",
       "name": "/playbook_note",
       "risk": "ask",
@@ -1501,6 +1549,18 @@
       "summary": "Post a peer-to-peer coordination message (with optional @handle mentions) to the run board."
     },
     {
+      "category": "diagnostics",
+      "name": "/prediction",
+      "risk": "safe",
+      "summary": "read-only prediction, KV-prefix hook, RePrompt & W2 bundle status"
+    },
+    {
+      "category": "runtime",
+      "name": "/prediction_reprompt_status",
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1)."
+    },
+    {
       "category": "persona",
       "name": "/prefer",
       "risk": "mutation",
@@ -1511,6 +1571,12 @@
       "name": "/preferences_status",
       "risk": "safe",
       "summary": "List learned user preferences that shape future responses."
+    },
+    {
+      "category": "diagnostics",
+      "name": "/prewarm",
+      "risk": "safe",
+      "summary": "read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status"
     },
     {
       "category": "memory",
@@ -1571,6 +1637,12 @@
       "name": "/prompts",
       "risk": "safe",
       "summary": "List, show, or locate the editable system/agent prompt files; reload re-reads them."
+    },
+    {
+      "category": "diagnostics",
+      "name": "/providers",
+      "risk": "safe",
+      "summary": "show model provider bindings, workers, and fallback health"
     },
     {
       "category": "memory",
@@ -1709,6 +1781,18 @@
       "name": "/repository_symbol_index",
       "risk": "safe",
       "summary": "Build a bounded read-only declaration index inside one guarded repository."
+    },
+    {
+      "category": "diagnostics",
+      "name": "/reprompt",
+      "risk": "mutation",
+      "summary": "unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)"
+    },
+    {
+      "category": "diagnostics",
+      "name": "/reprompt_watch",
+      "risk": "ask",
+      "summary": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."
     },
     {
       "category": "runtime",
@@ -2293,6 +2377,12 @@
       "summary": "Analyze one guarded local PNG/JPEG/BMP with the configured local vision model."
     },
     {
+      "category": "diagnostics",
+      "name": "/watch",
+      "risk": "mutation",
+      "summary": "inspect or arm bounded asynchronous task wakeup watches"
+    },
+    {
       "category": "web",
       "name": "/weather",
       "risk": "ask",
@@ -2639,6 +2729,10 @@
       "summary": "Inspect bounded metadata, loudness, geometry, and hash for guarded WAV, MIDI, AVI, GLB/glTF, OBJ, or STL assets"
     },
     {
+      "name": "next_prompt",
+      "summary": "Predict ranked, redacted next follow-up prompts (read-only)"
+    },
+    {
       "name": "output_digest",
       "summary": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path."
     },
@@ -2685,6 +2779,10 @@
     {
       "name": "regex_lab",
       "summary": "Pure bounded regex tester, match/group/span inspector, substitution previewer, and static ReDoS hazard analyzer"
+    },
+    {
+      "name": "reprompt_watch",
+      "summary": "Manage RePrompt continuation and async-wait wakeup watches"
     },
     {
       "name": "run_program",

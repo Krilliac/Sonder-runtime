@@ -529,3 +529,157 @@ def test_native_tool_loop_refuses_an_orrery_model_whose_server_does_not_advertis
     server = FakeServer(health=_health(capabilities=("streaming", "fim")), handlers={})
     gateway = _gateway(server)
     assert gateway.supports_native_tools(tier="code") is False
+
+
+def test_infill_first_class_v1_infill_route_extra_chunks_and_remote_consent():
+    from sonder_runtime.domain.common.errors import Forbidden
+
+    infill_reply = {
+        "index": 0,
+        "content": " if key in self.d:\n            return self.d[key]\n        return -1",
+        "stop": True,
+        "stop_type": "eos",
+        "model": MODEL,
+        "tokens_predicted": 16,
+        "tokens_evaluated": 98,
+        "timings": {"prompt_n": 98, "predicted_n": 16, "total_ms": 222.4},
+        "sonder": {"api_version": 1, "request_id": "fim-1"},
+    }
+    server = FakeServer(handlers={"/v1/infill": lambda payload: infill_reply})
+    gateway = _gateway(server)
+    result = gateway.infill(
+        input_prefix="    def get(self, key: int) -> int:\n       ",
+        input_suffix="\n\n    def put(self, key: int, val: int) -> None:\n",
+        input_extra=({"filename": "cache.py", "text": "class LRUCache:\n    pass\n"},),
+        max_tokens=16,
+        temperature=0.0,
+        stop=_SPEC_STOP,
+        context=_ctx(),
+    )
+    assert result.endpoint == "/v1/infill"
+    assert result.model == MODEL
+    assert result.finish_reason == "eos"
+    assert "return self.d[key]" in result.text
+    (path, body), = server.posts
+    assert path == "/v1/infill"
+    assert body["model"] == MODEL
+    assert body["input_prefix"].startswith("    def get")
+    assert body["input_suffix"].strip().startswith("def put")
+    assert body["input_extra"] == [{"filename": "cache.py", "text": "class LRUCache:\n    pass\n"}]
+    assert body["n_predict"] == 16 and body["temperature"] == 0.0
+    assert body["stop"] == _SPEC_STOP and body["stream"] is False
+
+    # Older SI servers that only expose /infill (404 on /v1/infill) fall back cleanly.
+    legacy_404 = urllib.error.HTTPError(
+        "http://127.0.0.1:11437/v1/infill", 404, "Not Found", {},
+        __import__("io").BytesIO(b'{"error":{"code":"not_found","message":"no /v1/infill"}}'),
+    )
+    legacy_server = FakeServer(handlers={
+        "/v1/infill": lambda payload: legacy_404,
+        "/infill": lambda payload: infill_reply,
+    })
+    legacy_res = _gateway(legacy_server).infill(
+        CodeInfillRequest(
+            prefix="x = ",
+            suffix="\n",
+            extra=({"filename": "a.py", "text": "# header\n"},),
+            max_tokens=8,
+        ),
+        _ctx(),
+    )
+    assert legacy_res.endpoint == "/infill"
+    assert [p for p, _ in legacy_server.posts] == ["/v1/infill", "/infill"]
+
+    # RET-02 remote cloud model consent applies before any infill POST.
+    cloud_health = _health(models=("orrery-cloud:cloud",))
+    cloud_server = FakeServer(health=cloud_health, handlers={"/v1/infill": lambda payload: infill_reply})
+    cloud_gw = _gateway(cloud_server)
+    with pytest.raises(Forbidden, match="remote cloud provider"):
+        cloud_gw.infill(
+            CodeInfillRequest(prefix="x = ", model="orrery-cloud:cloud", prefer_infill_endpoint=True),
+            _ctx(),
+        )
+    assert cloud_server.posts == []
+
+
+def test_generate_routes_input_prefix_and_input_suffix_options_to_v1_infill():
+    infill_reply = {
+        "index": 0,
+        "content": "return a + b",
+        "stop": True,
+        "stop_type": "eos",
+        "model": MODEL,
+        "tokens_predicted": 4,
+        "tokens_evaluated": 18,
+        "timings": {"prompt_n": 18, "predicted_n": 4, "total_ms": 20.0, "prompt_ms": 5.0, "predicted_ms": 15.0},
+        "sonder": {"api_version": 1, "request_id": "fim-gen-1", "token_counts_from_backend": True},
+    }
+    server = FakeServer(handlers={"/v1/infill": lambda payload: infill_reply})
+    gateway = _gateway(server)
+    response = gateway.generate(
+        ModelRequest(
+            prompt="",
+            tier="code",
+            options={
+                "input_prefix": "def add(a, b):\n    ",
+                "input_suffix": "\n",
+                "input_extra": [{"filename": "math_utils.py", "text": "# helpers\n"}],
+                "temperature": 0.0,
+                "num_predict": 16,
+                "stop": _SPEC_STOP,
+            },
+        ),
+        _ctx(),
+    )
+    assert response.text == "return a + b"
+    assert response.model == MODEL
+    assert response.tokens_in == 18 and response.tokens_out == 4
+    assert response.finish_reason == "stop"
+    assert gateway.last_response_meta["endpoint"] == "/v1/infill"
+    (path, body), = server.posts
+    assert path == "/v1/infill"
+    assert body["input_prefix"] == "def add(a, b):\n    "
+    assert body["input_suffix"] == "\n"
+    assert body["input_extra"] == [{"filename": "math_utils.py", "text": "# helpers\n"}]
+    assert body["max_tokens"] == 16 and body["temperature"] == 0.0
+    assert body["stop"] == _SPEC_STOP
+
+    # Mixing chat-only fields with FIM options fails closed before any I/O.
+    bad_server = FakeServer(handlers={"/v1/infill": lambda payload: infill_reply})
+    with pytest.raises(InvalidInput):
+        _gateway(bad_server).generate(
+            ModelRequest(
+                prompt="",
+                tier="code",
+                system="chat system prompt",
+                options={"input_prefix": "def f():\n    ", "input_suffix": "\n"},
+            ),
+            _ctx(),
+        )
+    assert bad_server.posts == []
+
+    # Unadvertised FIM capability refuses generate() FIM options before any POST.
+    no_fim_server = FakeServer(
+        health=_health(capabilities=("streaming",)),
+        handlers={"/v1/infill": lambda payload: infill_reply},
+    )
+    with pytest.raises(UnsupportedProviderFeature, match="fim"):
+        _gateway(no_fim_server).generate(
+            ModelRequest(prompt="", tier="code", options={"input_prefix": "x = ", "input_suffix": "\n"}),
+            _ctx(),
+        )
+    assert no_fim_server.posts == []
+
+    # Malformed input_extra chunks fail closed before any I/O.
+    for bad_extra in (
+        "not-a-list",
+        [{"filename": "a.py"}],
+        [{"filename": "bad\nname.py", "text": "x"}],
+        [{"filename": "a.py", "text": "nul\x00byte"}],
+        [{"filename": "a.py", "text": "x", "unexpected": "1"}],
+        [{"filename": "a.py", "text": "x"}] * 65,
+    ):
+        with pytest.raises(ValueError):
+            CodeInfillRequest(prefix="x = ", extra=bad_extra)  # type: ignore[arg-type]
+
+

@@ -768,6 +768,9 @@ def unsubscribe_fleet_snapshots(callback) -> None:
             pass
 
 
+_PRESSURE_CLOCK = time.monotonic
+
+
 def _notify_snapshot_subscribers(agent_id: str, event: str) -> None:
     with _LOCK:
         subscribers = list(_SNAPSHOT_SUBSCRIBERS)
@@ -778,14 +781,9 @@ def _notify_snapshot_subscribers(agent_id: str, event: str) -> None:
     except Exception as exc:
         _remember_store_error(exc)
         return
-    _PRESSURE_TRACKER.update(
-        snap.get("active_model_calls") or 0,
-        snap.get("worker_slots_total") or max(1, snap.get("running_agents", 1)),
-    )
-    snap["pressure"] = {
-        "ewma": _PRESSURE_TRACKER.ewma,
-        "band": _PRESSURE_TRACKER.band,
-    }
+    slots_total = snap.get("worker_slots_total") or max(1, snap.get("running_agents", 1))
+    with _LOCK:
+        snap["pressure"] = _PRESSURE_TRACKER.sample_throttled(snap.get("active_model_calls") or 0, slots_total, ts=_PRESSURE_CLOCK())
     for cb in subscribers:
         try:
             cb(snap, agent_id, event)
@@ -1277,26 +1275,24 @@ def start_delegated(
 
 
 def snapshot(include_finished: bool = True, limit: int = 20) -> dict:
+    store_failed = False
     try:
-        data = fleet_store.snapshot(
-            include_finished=include_finished, limit=limit,
-        )
+        data = fleet_store.snapshot(include_finished=include_finished, limit=limit)
     except Exception as exc:
+        store_failed = True
         _remember_store_error(exc)
         with _LOCK:
             data = _capacity_mod.build_fallback_snapshot(
-                _AGENTS,
-                _EVENTS,
-                include_finished=include_finished,
-                limit=limit,
+                _AGENTS, _EVENTS, include_finished=include_finished, limit=limit,
                 max_events=_MAX_EVENTS,
-                progress_deadline_seconds=float(
-                    getattr(fleet_store, "progress_deadline_seconds", lambda: 120.0)()
-                ),
+                progress_deadline_seconds=float(getattr(fleet_store, "progress_deadline_seconds", lambda: 120.0)()),
             )
     from sonder_runtime.application.agents.delegation_runtime import merge_ephemeral_snapshot
     merge_ephemeral_snapshot(data, include_finished=include_finished, limit=limit)
-    data["capacity"] = capacity()
+    data["capacity"] = cap_info = capacity()
+    slots_total = data.get("worker_slots_total") or cap_info.get("worker_slots")
+    with _LOCK:
+        data["pressure"] = _PRESSURE_TRACKER.sample_throttled(data.get("active_model_calls") or 0, slots_total, store_failed=store_failed, ts=_PRESSURE_CLOCK())
     data["store_error"] = _STORE_ERROR
     return data
 
@@ -1333,22 +1329,18 @@ def discover_retained_agents(
     limit: int = 50,
 ) -> list[dict]:
     """Discover agents owned by this runtime inside one explicit scope."""
+    from sonder_runtime.bootstrap.operator_surfaces import MAX_RETAINED_LIST_LIMIT
     _ensure_owner()
     if not _retained_messaging_available():
-        raise RuntimeError(
-            "retained agent messaging requires a runtime restart after this update"
-        )
+        raise RuntimeError("retained agent messaging requires a runtime restart after this update")
     scoped_project = canonical_project_root(project) if project else ""
     if project and not scoped_project:
         raise ValueError("project must name an existing directory or source file")
+    bounded = max(1, min(int(limit or 50), MAX_RETAINED_LIST_LIMIT))
     return fleet_store.list_agents_scoped(
-        _OWNER_ID,
-        project=scoped_project,
-        parent_id=parent_id,
-        include_finished=include_finished,
-        limit=limit,
-        principal_id=_PRINCIPAL_ID,
-        principal_secret=_PRINCIPAL_SECRET,
+        _OWNER_ID, project=scoped_project, parent_id=parent_id,
+        include_finished=include_finished, limit=bounded,
+        principal_id=_PRINCIPAL_ID, principal_secret=_PRINCIPAL_SECRET,
     )
 
 
@@ -1357,52 +1349,43 @@ def send_retained_agent_message(
     project: str = "",
 ) -> dict:
     """Queue a same-principal, same-project, same-tree follow-up or steer."""
+    from sonder_runtime.bootstrap import operator_surfaces as _osurf
     _ensure_owner()
     if not _retained_messaging_available():
-        raise RuntimeError(
-            "retained agent messaging requires a runtime restart after this update"
-        )
+        raise RuntimeError("retained agent messaging requires a runtime restart after this update")
+    body = _osurf.validate_retained_message_body(
+        message, max_chars=int(getattr(fleet_store, "MAX_MESSAGE_CHARS", _osurf.MAX_RETAINED_MESSAGE_CHARS)),
+    )
     scoped_project = canonical_project_root(project) if project else ""
     if project and not scoped_project:
         raise ValueError("project must name an existing directory or source file")
     receipt = fleet_store.queue_agent_message(
-        sender_id,
-        recipient_id,
-        _OWNER_ID,
-        project=scoped_project,
-        mode=mode,
-        body=message,
-        principal_id=_PRINCIPAL_ID,
-        principal_secret=_PRINCIPAL_SECRET,
+        sender_id, recipient_id, _OWNER_ID, project=scoped_project, mode=mode, body=body,
+        principal_id=_PRINCIPAL_ID, principal_secret=_PRINCIPAL_SECRET,
     )
     _event(recipient_id, "%s message queued [%s]" % (receipt["mode"], receipt["message_id"]))
-    return receipt
+    return _osurf.annotate_retained_receipt(receipt)
 
 
 def receive_retained_agent_messages(
     recipient_id: str, *, project: str = "", limit: int = 8,
 ) -> list[dict]:
     """Claim messages at a trusted cooperative worker checkpoint."""
+    from sonder_runtime.bootstrap import operator_surfaces as _osurf
     _ensure_owner()
     if not _retained_messaging_available():
-        raise RuntimeError(
-            "retained agent messaging requires a runtime restart after this update"
-        )
+        raise RuntimeError("retained agent messaging requires a runtime restart after this update")
     scoped_project = canonical_project_root(project) if project else ""
     if project and not scoped_project:
         raise ValueError("project must name an existing directory or source file")
+    bounded = max(1, min(int(limit or 8), _osurf.MAX_RETAINED_RECEIVE_LIMIT))
     receipts = fleet_store.claim_agent_messages(
-        recipient_id, _OWNER_ID, project=scoped_project, limit=limit,
+        recipient_id, _OWNER_ID, project=scoped_project, limit=bounded,
         principal_id=_PRINCIPAL_ID, principal_secret=_PRINCIPAL_SECRET,
     )
     for receipt in receipts:
-        _event(
-            recipient_id,
-            "%s message delivered [%s]" % (
-                receipt["mode"], receipt["message_id"],
-            ),
-        )
-    return receipts
+        _event(recipient_id, "%s message delivered [%s]" % (receipt["mode"], receipt["message_id"]))
+    return [_osurf.annotate_retained_receipt(r) for r in receipts]
 
 
 def format_capacity(data: dict | None = None) -> str:
@@ -1415,12 +1398,13 @@ def format_snapshot(data: dict) -> str:
 
 
 def reset_for_tests() -> None:
-    global _OWNER_REGISTERED, _STORE_ERROR, _RESERVED_SLOTS
+    global _OWNER_REGISTERED, _STORE_ERROR, _RESERVED_SLOTS, _PRESSURE_TRACKER
     with _LOCK:
         _AGENTS.clear()
         _EVENTS.clear()
         _RESERVED_AGENT_IDS.clear()
         _RESERVED_SLOTS = 0
+        _PRESSURE_TRACKER = fleet_pressure.PressureTracker()
     fleet_store.clear_all()
     from sonder_runtime.application.agents.delegation_runtime import clear_ephemeral_state
     clear_ephemeral_state()

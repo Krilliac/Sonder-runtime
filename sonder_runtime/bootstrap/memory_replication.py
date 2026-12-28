@@ -1067,14 +1067,28 @@ class MemoryReplicationService:
         )
         return cursor, source_epoch, digest
 
-    def replicate_once(self):
+    def replicate_once(
+        self,
+        *,
+        compact_before_sequence: int | None = None,
+        retain_tombstones: bool = True,
+    ):
         """Send one bounded current page to every fixed configured peer.
 
         There is no caller-selected peer, source scope, cursor, retry policy,
         or background dispatch.  A stopped peer returns the coordinator's
         stable ``pending``/``sink_failure`` evidence and leaves the local cursor
-        untouched for a later operator-invoked exact retry.
+        untouched for a later operator-invoked exact retry.  When an explicit
+        ``compact_before_sequence`` watermark at or below the acknowledged
+        cursor is supplied, compacts acknowledged history after durable persist.
         """
+        if compact_before_sequence is not None and (
+            isinstance(compact_before_sequence, bool)
+            or not isinstance(compact_before_sequence, int)
+            or compact_before_sequence < 1
+        ):
+            raise ValueError("compact_before_sequence must be a positive integer")
+        do_compact_watermark: int | None = None
         with self._lock:
             self._require_live()
             if not self._started:
@@ -1140,7 +1154,17 @@ class MemoryReplicationService:
                 attempt=attempt,
                 acknowledged_anchor=acknowledged_anchor,
             )
-            return outcome
+            if (
+                compact_before_sequence is not None
+                and compact_before_sequence <= next_cursor
+            ):
+                do_compact_watermark = compact_before_sequence
+        if do_compact_watermark is not None:
+            self.compact_acknowledged_journal(
+                do_compact_watermark,
+                retain_tombstones=retain_tombstones,
+            )
+        return outcome
 
     def receiver(self) -> MemoryReplicationReceiver | None:
         """Create the optional fixed-policy local receiver without peer I/O."""
@@ -1191,6 +1215,37 @@ class MemoryReplicationService:
             self._receiver_sink = sink
             self._receiver = receiver
             return receiver
+
+    def compact_acknowledged_journal(
+        self,
+        before_sequence: int,
+        *,
+        retain_tombstones: bool = True,
+        limit: int = 1024,
+    ) -> int:
+        """Compact acknowledged replication journal rows strictly before ``before_sequence``.
+
+        Fails closed (returns ``0``) when ``before_sequence`` exceeds the
+        durably acknowledged ``self._cursor`` so the anchor row is never pruned.
+        """
+        if (
+            isinstance(before_sequence, bool)
+            or not isinstance(before_sequence, int)
+            or before_sequence < 1
+        ):
+            raise ValueError("before_sequence must be a positive integer")
+        with self._lock:
+            self._require_live()
+            if before_sequence > self._cursor:
+                return 0
+            journal = self._journal_for_attempt()
+            return int(
+                journal.compact_acknowledged_history(
+                    before_sequence,
+                    retain_tombstones=retain_tombstones,
+                    limit=limit,
+                )
+            )
 
     def status(self) -> dict[str, object]:
         """Return local policy and bounded last-attempt evidence only."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import re
 from threading import RLock
@@ -217,7 +218,25 @@ class ArtifactMobilityBinding:
         repository.load_operation_for_fencing(operation_id)
         # Local recovery only; an explicit resume remains the sole dispatcher.
         repository.recover_expired_leases(now=time.time())
-        return self._dispatch_service(resuming=True).resume(operation_id).public_status()
+        status = self._dispatch_service(resuming=True).resume(operation_id).public_status()
+        try:
+            self.maintain_receipts(limit=8)
+        except MobilityJournalError as exc:
+            logging.getLogger(__name__).debug(
+                "skipping post-resume receipt maintenance: %s",
+                mobility_error_projection(exc)["outcome_code"],
+            )
+        return status
+
+    def maintain_receipts(self, *, limit: int = 8) -> dict[str, int]:
+        """Run bounded expired terminal-receipt pruning while preserving tombstones."""
+        config = self._config()
+        repository = self._repository_for_dispatch()
+        return repository.prune_expired_terminal_receipts(
+            config.artifact_mobility_source.source_owner_id,
+            now=time.time(),
+            limit=limit,
+        )
 
     def status(self, operation_id):
         config = self._config()

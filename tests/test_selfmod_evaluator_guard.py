@@ -555,3 +555,237 @@ def test_client_withdraws_the_request_when_the_task_cannot_start(monkeypatch, tm
                         lambda argv, **_k: subprocess.CompletedProcess(argv, 1, "", "denied"))
     assert evaluator_client.main([str(_client_request(tmp_path, "d" * 32))]) == 1
     assert list(inbox.iterdir()) == []
+
+
+def _win32_pid_is_alive(pid: int) -> bool:
+    import ctypes
+    import ctypes.wintypes as wt
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    k32.WaitForSingleObject.restype = wt.DWORD
+    k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.GetExitCodeProcess.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+    # SYNCHRONIZE (0x00100000) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000)
+    handle = k32.OpenProcess(0x00101000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        # Give the kernel up to 500 ms to finalize handle teardown after job close.
+        if k32.WaitForSingleObject(handle, 500) == 0:
+            return False
+        code = wt.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return int(code.value) == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _win32_force_kill_pid(pid: int) -> None:
+    import ctypes
+    import ctypes.wintypes as wt
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    k32.TerminateProcess.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+    handle = k32.OpenProcess(0x0001, False, int(pid))
+    if handle:
+        try:
+            k32.TerminateProcess(handle, 1)
+        finally:
+            k32.CloseHandle(handle)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object containment test")
+def test_held_out_timeout_terminates_escaped_grandchild_via_job_object(tmp_path, monkeypatch):
+    pid_file = tmp_path / "grandchild.pid"
+    child_helper = tmp_path / "spawn_grandchild.py"
+    child_helper.write_text(
+        "import pathlib, subprocess, sys\n"
+        "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        "    creationflags=flags,\n"
+        ")\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nightly_selfmod, "REPO", tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_selfmod_job_canary.py").write_text(
+        "from selfmod_job_canary import answer\n\ndef test_answer():\n    assert answer() == 42\n",
+        encoding="utf-8",
+    )
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    # Intermediate child spawns a detached grandchild and exits immediately (breaking
+    # parent-PID ancestry for taskkill /T), while pytest hangs past the held-out timeout.
+    spawner_code = (
+        "import subprocess, sys, time\n"
+        "def answer():\n"
+        f"    subprocess.run([sys.executable, {str(child_helper)!r}], check=True)\n"
+        "    time.sleep(30)\n"
+        "    return 42\n"
+    )
+    (candidate / "selfmod_job_canary.py").write_text(spawner_code, encoding="utf-8")
+    prepared = nightly_selfmod._prepare_held_out("selfmod_job_canary.py", candidate, timeout=2)
+    grandchild_pid: int | None = None
+    try:
+        completed = subprocess.run(
+            prepared["command"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        assert completed.returncode == 124, completed.stdout + completed.stderr
+        assert "evaluator timed out" in completed.stdout
+        assert pid_file.is_file(), "grandchild was never spawned before timeout"
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert not _win32_pid_is_alive(grandchild_pid), (
+            f"escaped grandchild pid={grandchild_pid} survived held-out timeout"
+        )
+    finally:
+        if grandchild_pid is not None:
+            _win32_force_kill_pid(grandchild_pid)
+        if prepared["cleanup"] is not None:
+            prepared["cleanup"].cleanup()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows taskkill TimeoutExpired fallback test")
+def test_held_out_terminate_tree_reaps_descendants_when_taskkill_times_out():
+    # Execute _HELD_OUT_RUNNER definitions up to `try:` so we test the exact inlined
+    # terminate_tree helper when taskkill raises TimeoutExpired and no Job Object is attached.
+    runner_src = nightly_selfmod._HELD_OUT_RUNNER
+    helper_prefix = runner_src.split("\ntry:\n    process = ", 1)[0]
+    # Strip top-level payload execution before `def terminate_tree` by extracting from imports + helpers.
+    import ast as ast_mod
+
+    tree = ast_mod.parse(helper_prefix)
+    kept_nodes = [
+        node for node in tree.body
+        if isinstance(node, (ast_mod.Import, ast_mod.ImportFrom, ast_mod.FunctionDef, ast_mod.ClassDef))
+    ]
+    mod_ast = ast_mod.Module(body=kept_nodes, type_ignores=[])
+    ns: dict[str, object] = {}
+    exec(compile(mod_ast, "<_HELD_OUT_RUNNER_helpers>", "exec"), ns)
+    terminate_tree = ns["terminate_tree"]
+    assert callable(terminate_tree)
+
+    # Spawn a real child -> grandchild tree WITHOUT a job object, force taskkill to raise TimeoutExpired,
+    # and verify terminate_tree still reaps both child and grandchild via direct Win32 reaping.
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                "print(gc.pid, flush=True); "
+                "time.sleep(60)"
+            ),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    grandchild_pid: int | None = None
+    orig_run = subprocess.run
+    try:
+        line = child.stdout.readline().strip() if child.stdout is not None else ""
+        grandchild_pid = int(line)
+        assert _win32_pid_is_alive(grandchild_pid)
+
+        def hung_taskkill(argv, *args, **kwargs):
+            if argv and str(argv[0]).lower().startswith("taskkill"):
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 10))
+            return orig_run(argv, *args, **kwargs)
+
+        ns["subprocess"] = SimpleNamespace(
+            run=hung_taskkill,
+            DEVNULL=subprocess.DEVNULL,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            SubprocessError=subprocess.SubprocessError,
+        )
+        closed_jobs: list[bool] = []
+
+        class _FailedTerminateJob:
+            def terminate(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                closed_jobs.append(True)
+
+        terminate_tree(child.pid, _FailedTerminateJob())
+        assert closed_jobs == [True]
+        child.wait(timeout=5)
+        assert not _win32_pid_is_alive(child.pid)
+        assert not _win32_pid_is_alive(grandchild_pid), (
+            f"grandchild pid={grandchild_pid} survived taskkill TimeoutExpired"
+        )
+    finally:
+        with __import__("contextlib").suppress(Exception):
+            child.kill()
+            child.wait(timeout=2)
+        if grandchild_pid is not None:
+            _win32_force_kill_pid(grandchild_pid)
+
+
+def test_windows_job_create_for_closes_handle_on_ctypes_argument_error():
+    import ast as ast_mod
+    import ctypes
+
+    runner_src = nightly_selfmod._HELD_OUT_RUNNER
+    helper_prefix = runner_src.split("\ntry:\n    process = ", 1)[0]
+    tree = ast_mod.parse(helper_prefix)
+    kept_nodes = [
+        node for node in tree.body
+        if isinstance(node, (ast_mod.Import, ast_mod.ImportFrom, ast_mod.FunctionDef, ast_mod.ClassDef))
+    ]
+    mod_ast = ast_mod.Module(body=kept_nodes, type_ignores=[])
+    ns: dict[str, object] = {}
+    exec(compile(mod_ast, "<_HELD_OUT_RUNNER_windows_job>", "exec"), ns)
+    ns["os"] = SimpleNamespace(name="nt")
+    windows_job_cls = ns["_WindowsJob"]
+
+    # Case 1: AssignProcessToJobObject raises ctypes.ArgumentError after CreateJobObjectW succeeds.
+    closed_handles: list[int] = []
+    ns["_win_kernel32"] = lambda: SimpleNamespace(
+        CreateJobObjectW=lambda _sec, _name: 4242,
+        SetInformationJobObject=lambda _job, _cls, _ptr, _sz: 1,
+        AssignProcessToJobObject=lambda _job, _proc: (_ for _ in ()).throw(
+            ctypes.ArgumentError("argument 2: non-CPython handle wrapper rejected")
+        ),
+        CloseHandle=lambda handle: closed_handles.append(int(handle)) or 1,
+    )
+    assert windows_job_cls.create_for(SimpleNamespace(_handle=999)) is None
+    assert closed_handles == [4242]
+
+    # Case 2: Non-CPython handle wrapper raises ctypes.ArgumentError during int(process_handle).
+    class _BadHandleWrapper:
+        def __int__(self) -> int:
+            raise ctypes.ArgumentError("handle wrapper cannot coerce to int")
+
+    closed_handles.clear()
+    ns["_win_kernel32"] = lambda: SimpleNamespace(
+        CreateJobObjectW=lambda _sec, _name: 7373,
+        SetInformationJobObject=lambda _job, _cls, _ptr, _sz: 1,
+        AssignProcessToJobObject=lambda _job, _proc: 1,
+        CloseHandle=lambda handle: closed_handles.append(int(handle)) or 1,
+    )
+    assert windows_job_cls.create_for(SimpleNamespace(_handle=_BadHandleWrapper())) is None
+    assert closed_handles == [7373]
+

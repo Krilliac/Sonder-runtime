@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from threading import RLock
 from types import MappingProxyType
 import re
 from typing import Any
@@ -50,6 +51,7 @@ class LifecycleHookRegistry:
             raise HookRegistrationError("max_hooks is out of bounds")
         self._max_hooks = max_hooks
         self._hooks: dict[str, _Registration] = {}
+        self._lock = RLock()
 
     def register(
         self,
@@ -67,12 +69,14 @@ class LifecycleHookRegistry:
             raise HookRegistrationError("hook callback must be callable")
         if isinstance(priority, bool) or not isinstance(priority, int):
             raise HookRegistrationError("hook priority must be an integer")
-        if name not in self._hooks and len(self._hooks) >= self._max_hooks:
-            raise HookRegistrationError("hook registry capacity exhausted")
-        self._hooks[name] = _Registration(name, event, priority, callback)
+        with self._lock:
+            if name not in self._hooks and len(self._hooks) >= self._max_hooks:
+                raise HookRegistrationError("hook registry capacity exhausted")
+            self._hooks[name] = _Registration(name, event, priority, callback)
 
     def unregister(self, name: str) -> None:
-        self._hooks.pop(name, None)
+        with self._lock:
+            self._hooks.pop(name, None)
 
     def dispatch(self, event: str, payload: Mapping[str, Any] | None = None) -> HookDispatchResult:
         if not isinstance(event, str) or not _NAME.fullmatch(event):
@@ -84,10 +88,13 @@ class LifecycleHookRegistry:
         if len(payload) > MAX_PAYLOAD_FIELDS:
             raise HookRegistrationError("hook payload has too many fields")
         safe_payload = MappingProxyType(dict(payload))
-        registrations = sorted(
-            (item for item in self._hooks.values() if item.event == event),
-            key=lambda item: (-item.priority, item.name),
-        )
+        with self._lock:
+            registrations = tuple(
+                sorted(
+                    (item for item in self._hooks.values() if item.event == event),
+                    key=lambda item: (-item.priority, item.name),
+                )
+            )
         invoked: list[str] = []
         failures: list[HookFailure] = []
         for registration in registrations:
@@ -99,10 +106,12 @@ class LifecycleHookRegistry:
         return HookDispatchResult(event, tuple(invoked), tuple(failures))
 
     def names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._hooks))
+        with self._lock:
+            return tuple(sorted(self._hooks))
 
     def __len__(self) -> int:
-        return len(self._hooks)
+        with self._lock:
+            return len(self._hooks)
 
 
 __all__ = [

@@ -90,6 +90,8 @@ from sonder_runtime.interfaces.repl.facades.developer_tools import (
     render_tools_command as _render_tools_command,
     start_test_command as _start_test_command,
 )
+from sonder_runtime.interfaces.repl.facades import next_prompt as _next_prompt_facade
+from sonder_runtime.interfaces.repl.facades import reprompt_watch as _reprompt_watch_facade
 from sonder_runtime.application.context import local_owner_context as _local_owner_context
 from sonder_runtime.interfaces.repl.facades.debug_tools import (
     crash_command as _render_crash_command,
@@ -242,6 +244,35 @@ _legacy_runtime = None
 server = _LegacyRuntimeProxy()
 
 
+def _active_doctor_owner() -> object | None:
+    """Return the configured REPL runtime owner without raising when unbound."""
+    if isinstance(server, _LegacyRuntimeProxy):
+        return _legacy_runtime
+    return server
+
+
+def _try_server_attr(srv, name: str, default=None):
+    """Safely probe an optional attribute across ``_LegacyRuntimeProxy``."""
+    try:
+        return getattr(srv, name)
+    except (AttributeError, DependencyUnavailable):
+        return default
+
+
+def _try_active_task_ledger(srv, *, project=""):
+    """Safely probe ``active_task_ledger`` across ``_LegacyRuntimeProxy``."""
+    try:
+        ledger_getter = getattr(srv, "active_task_ledger", None)
+    except (AttributeError, DependencyUnavailable):
+        return None
+    if not callable(ledger_getter):
+        return None
+    try:
+        return ledger_getter(project=project)
+    except Exception:
+        return None
+
+
 def configure_legacy_runtime(runtime):
     """Inject the runtime used by all REPL commands.
 
@@ -363,7 +394,7 @@ class _NdjsonCommandWriter(_JsonLinesWriter):
 
 
 def _read_input(prompt, *, history=None, composer=False, argument_completer=None,
-                refresh_frame=None):
+                refresh_frame=None, suggestions=(), wakeup_poll=None):
     """Prompt for a line, optionally in the raw terminal composer frame."""
     if slash_menu is not None:
         try:
@@ -376,6 +407,10 @@ def _read_input(prompt, *, history=None, composer=False, argument_completer=None
                     # Shift+Tab goes through the same audited tool /mode
                     # uses, then the frame redraws with the new mode.
                     extra = {"mode_cycle": _cycle_mode, "refresh_frame": refresh_frame}
+                if suggestions:
+                    extra["suggestions"] = tuple(suggestions)
+                if wakeup_poll is not None:
+                    extra["wakeup_poll"] = wakeup_poll
                 return slash_menu.read_line(
                     "" if composer else prompt,
                     history=history, frame=prompt if composer else "",
@@ -562,6 +597,18 @@ def _save_history(entries, path=None):
 # ``_confirm`` pushes a slash command typed as an approval answer here, so
 # the main loop's history (and readline's) can recall it with Up.
 _HISTORY_SINK = None
+
+
+def _retire_replaced_repl_session(previous_session_id):
+    """Best-effort checkpoint cleanup when the user explicitly runs ``/new`` (Rank #11)."""
+    if not previous_session_id:
+        return None
+    try:
+        from sonder_runtime.adapters.web import lifecycle as _sonder_lifecycle
+
+        return _sonder_lifecycle.retire_http_session_checkpoints(previous_session_id)
+    except Exception:  # noqa: BLE001 - best-effort terminal session checkpoint retirement must never fail /new
+        return None
 
 
 def _clear_terminal_scrollback(stream=None):
@@ -894,6 +941,54 @@ def _repl_console_owner():
     return "rc-" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _repl_is_promotions_admin() -> bool:
+    """Explicit opt-in admin authorization for cross-owner ``/promotions --all``."""
+    return False
+
+
+def _repl_promotions_command(
+    arg: str,
+    *,
+    project: str,
+    preview_fn: object,
+    authenticated_owner: str,
+    is_admin: bool = False,
+) -> str:
+    """Handle ``/promotions`` strictly bound to the authenticated owner (RT-15I-01)."""
+    if not callable(preview_fn):
+        return "promotion candidates: unavailable"
+    raw_arg = arg.strip()
+    eff_project = project or ""
+    if raw_arg == "--all":
+        if not is_admin:
+            return "refused: cross-owner /promotions --all requires explicit admin authorization"
+        candidates = preview_fn(
+            project=eff_project,
+            owner_id=None,
+            allow_all_owners=True,
+        )
+    elif raw_arg:
+        return "usage: /promotions [--all] (ordinary previews are bound to the authenticated console owner)"
+    else:
+        if not authenticated_owner:
+            return "promotion candidates: unavailable (no authenticated owner)"
+        candidates = preview_fn(
+            project=eff_project,
+            owner_id=authenticated_owner,
+        )
+    if not candidates:
+        return f"promotion candidates ({eff_project or 'default'}): none"
+    lines = [f"promotion candidates ({eff_project or 'default'}):"]
+    for cand in candidates[:20]:
+        lines.append(
+            f"  - {cand.memory_id} [{cand.label.value}] "
+            f"score={cand.evidence_score:.2f} "
+            f"support={cand.support_count} "
+            f"contradictions={cand.contradiction_count}"
+        )
+    return "\n".join(lines)
+
+
 def _repl_autopilot_owner(cmd, arg):
     """The owner to pass for one ``/autopilot`` or ``/mission`` line, or None."""
     words = str(arg or "").split(None, 1)
@@ -1092,7 +1187,7 @@ def _run_catalogued(line, cmd):
         return "refused %s: %s" % (cmd, exc)
     if parsed:
         tool, kwargs = parsed
-        handler = getattr(server, tool, None)
+        handler = _try_server_attr(server, tool, None)
         if callable(handler):
             # A successful /login is the REPL's authenticated session. Thread
             # it through catalogue-dispatched tools that explicitly accept a
@@ -1353,7 +1448,7 @@ def _unselectable_tier_reason(name):
         available = _selectable_tiers()
         if not name or name not in server.TIERS or name in available:
             return ""
-        if name in getattr(server, "CLOUD_TIERS", ()):
+        if name in _try_server_attr(server, "CLOUD_TIERS", ()):
             # One copy of the wording: the console explains a refusal exactly
             # the way the chat turn it prevents would have.
             message = server._cloud_disabled_message()
@@ -1361,7 +1456,7 @@ def _unselectable_tier_reason(name):
             message = ""
         return ModelSelectionFacade.withheld_reason(
             name, configured=server.TIERS, available=available,
-            cloud_tiers=getattr(server, "CLOUD_TIERS", ()),
+            cloud_tiers=_try_server_attr(server, "CLOUD_TIERS", ()),
             cloud_disabled_message=message,
         )
     except Exception:
@@ -1702,6 +1797,7 @@ def _status_state(tier=None, *, context=None, model_override=None,
     except Exception:
         model = "unknown"
     mode, elevated, reason, _blurb = _mode_fields(permission)
+    mode_short = PermissionModeFacade().short_label(permission)
     lanes, agents = ExecutionStatusFacade(
         lambda: server.execution_status_data(),
     ).counts(status)
@@ -1713,6 +1809,7 @@ def _status_state(tier=None, *, context=None, model_override=None,
         lanes=lanes if isinstance(lanes, int) else 0,
         project=str(project or "default"), elevated=elevated,
         elevated_reason=reason,
+        mode_short=mode_short,
     )
     # The status line omits zero counts; /status must not print an unknown
     # execution status as "0 running" (the old "[lanes ? | agents ?]").
@@ -1818,7 +1915,10 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
 "show me your stats", "which model should handle X", "read file foo.py"):
   /help              show this help
   /about             show source provenance, endpoint, session and mode details
-  /status [pool]     show mode, model, context, endpoint; pool shows worker detail
+  /status [pool|acceleration|prediction|reprompt]  show mode/model/endpoint; pool, acceleration, prediction, or reprompt detail
+  /prewarm [json]    read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status
+  /prediction [json] read-only prediction, KV-prefix hook, RePrompt & W2 bundle status
+  /reprompt [json]   unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)
   /logs [n]          show the last n records of this session's REPL log
   /trace [on|off]    toggle trace mode (bare = on); shows retrieval + prompt
   /strict [on|off]   toggle strict mode (bare = on); pins to the sonder alias
@@ -1862,6 +1962,7 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
   /compact           preview context compaction/rollover recommendations
   /commands [filter] list available commands by category, name, or risk
   /why [text]        explain how the previous plain-language turn (or [text]) routed
+  /next [1-5|--preview N|--json]  list, preview, or run predicted next prompts
   /version           show the runtime version and release stamp
   /activity [watch]  show once, or poll projected new events until Ctrl+C
   /work <task>       execute a guarded tool-using workflow with checklist/report
@@ -1901,7 +2002,12 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
   /prefer [text]     show/teach preferences; /prefer forget <id-or-key>
   /improve           show the next system improvement checklist
   /master [mode] ... run orchestration: ask, inline, delegate, or fleet
+  /masterstatus      show read-only live master/subagent status
   /agents            show live master/subagent activity
+  /providers         show model provider bindings, workers, and fallback health
+  /memorycandidates  preview pending grounded memory promotion candidates
+  /hooks [cmd]       list, explain, add, or remove lifecycle reprompt hooks
+  /watch [cmd]       inspect or arm bounded asynchronous task wakeup watches
   /lanes [help]      inspect and control durable agent conversations
   /recover [cursor] inspect managed work; /recover resume <id> <command-id> resumes verification
   /recovery          show the configured control-state recovery posture (read-only)
@@ -2182,9 +2288,9 @@ _TODO_ID_USAGE = {
 }
 _TODO_KNOWN_ACTIONS = frozenset(_TODO_ID_USAGE) | {
     "list", "ls", "add", "create", "new", "plan", "progress", "status",
-    "depend", "dep", "blockedby",
+    "depend", "dep", "blockedby", "next", "--next",
 }
-_MCP_ACTIONS = frozenset({"status", "show", "audit", "list", "refresh", "help", "?"})
+_MCP_ACTIONS = frozenset({"status", "show", "audit", "list", "refresh", "external", "help", "?"})
 
 
 def _is_int(text):
@@ -2219,6 +2325,10 @@ def _branch_usage_error(cmd, arg):
     elif command in ("/train", "/learn"):
         if text and not _is_int(text):
             return "usage: /train [N]  (N must be an integer, default %d)" % TRAIN_DEFAULT_N
+    elif command == "/next":
+        parsed_next = _next_prompt_facade.parse_next_command(text)
+        if parsed_next.action == "usage":
+            return parsed_next.error
     elif command == "/fact":
         if not text:
             return "usage: /fact <text> | /fact forget <id> confirm"
@@ -2251,7 +2361,7 @@ def _branch_usage_error(cmd, arg):
     elif command in ("/mcp", "/convergence"):
         action = text.lower()
         if action and action not in _MCP_ACTIONS:
-            return "usage: /mcp [status|refresh|help]  (unknown MCP action '%s')" % action
+            return "usage: /mcp [status|refresh|external|help]  (unknown MCP action '%s')" % action
     elif command in ("/write", "/append"):
         if len(raw.split(None, 1)) != 2:
             return "usage: %s <path> <text>" % command
@@ -2686,7 +2796,8 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
 
 def _print_chat_result(text, started_at, *, offer_feedback=False,
                        label="Sonder", error=False, indicator=None,
-                       interaction_id=None, metrics=None, live_stream=None):
+                       interaction_id=None, metrics=None, live_stream=None,
+                       next_prompts=None, wakeup=None):
     """Present one completed turn.
 
     Piped/scripted use keeps the historical plain output (answer, then a
@@ -2708,6 +2819,8 @@ def _print_chat_result(text, started_at, *, offer_feedback=False,
                 interaction_id=interaction_id,
                 feedback_offered=offer_feedback, label=label,
                 hint=_error_hint(answer) if error else "",
+                next_prompts=next_prompts,
+                wakeup=wakeup,
             ))
             raw = getattr(sys.stdout, "raw_line", None)
             if callable(raw):
@@ -3734,7 +3847,7 @@ def _model_listing(tier, active_model, tiers, installed, width):
     reasons = {}
     for name in sorted(set(server.TIERS).difference(tiers)):
         reason = _unselectable_tier_reason(name) or "unavailable"
-        if name in getattr(server, "CLOUD_TIERS", ()) and "SONDER_ALLOW_CLOUD" in reason:
+        if name in _try_server_attr(server, "CLOUD_TIERS", ()) and "SONDER_ALLOW_CLOUD" in reason:
             # The listing is a footnote, not the refusal: the full sentence
             # is what ``/model cloud-code`` (and the turn) still answers.
             reason = "cloud off %s SONDER_ALLOW_CLOUD=1 to opt in (prompts then leave this machine)" % S.g("sep")
@@ -3966,8 +4079,313 @@ def main(*, machine_output=False):
     # workspace separate so a conversational work request never falls back to
     # Sonder's own checkout merely because the namespace is the default label.
     workspace_root = ""
+
+    def _current_hook_project() -> str:
+        return str(workspace_root or "default")
     pending_workspace_work = ""
     queued_workspace_work = ""
+    queued_next_prompt = ""
+    last_turn_ctx = [None]
+    last_consumed_activity_id = [None]
+    from sonder_runtime.application.lifecycle_hooks import (
+        LifecycleHookRegistry,
+        RePromptWakeupService,
+    )
+    from sonder_runtime.adapters.ci_watch_runner import default_ci_runner
+    from sonder_runtime.adapters.task_watch_lookup import default_task_status_lookup
+    from sonder_runtime.domain.reprompt_wakeup import ProgressSnapshot
+
+    def _reprompt_progress_snapshot():
+        ws = workspace_root
+        marker = ""
+        if ws:
+            try:
+                import subprocess as _sub
+                done = _sub.run(
+                    ["git", "-C", ws, "status", "--porcelain"],
+                    shell=False,
+                    stdin=_sub.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if done.returncode == 0:
+                    marker = done.stdout[:4000]
+            except (OSError, ValueError, _sub.SubprocessError):
+                marker = ""
+        return ProgressSnapshot(progress_marker=marker)
+
+    from sonder_runtime.domain.security.redaction import redact_text as _reprompt_redactor
+
+    lifecycle_hooks = LifecycleHookRegistry()
+    reprompt_service = RePromptWakeupService(
+        hooks=lifecycle_hooks,
+        ci_runner=default_ci_runner,
+        task_status_lookup=default_task_status_lookup,
+        progress_provider=_reprompt_progress_snapshot,
+        redactor=_reprompt_redactor,
+        auto_start_watcher=True,
+    )
+    _kv_prepacker_holder: list[object] = [None]
+    try:
+        from sonder_runtime.adapters.filesystem.speculative_turn_prepacker import (
+            SpeculativeTurnPrepacker,
+        )
+        from sonder_runtime.application.ports.speculative_turn_prepacker import (
+            PackScope as _PrepackScope,
+        )
+        from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+            FleetPressure as _FleetPressure,
+            NextPromptKvPrefixHook,
+        )
+
+        from pathlib import Path as _ReplPath
+
+        _repl_root = _ReplPath(os.getcwd()).resolve()
+        if _repl_root.is_dir():
+            _kv_scope = _PrepackScope("local", str(_repl_root), "repl", "repl-v1")
+            _kv_prepacker = SpeculativeTurnPrepacker(_repl_root, _kv_scope, link_domain_closed=False)
+            _kv_prepacker_holder[0] = _kv_prepacker
+
+            class _GatewayKvPrefixSink:
+                """Opt-in kv_prefix_hint/1 sink bound to owned scope, principal, model, and generation.
+
+                Remains an inert no-op unless ``SONDER_KV_PREFIX_PREWARM_OPT_IN=1``
+                and the host provides a sender callable on ``server``
+                (``send_kv_prefix_hint`` / ``revoke_kv_prefix_hint``).
+                """
+
+                def __init__(
+                    self,
+                    *,
+                    enabled: bool,
+                    scope_id: str,
+                    model_id: str,
+                    owner: object,
+                    principal_sha256: str = "",
+                ) -> None:
+                    self._enabled = bool(enabled)
+                    self._scope_id = scope_id
+                    self._model_id = model_id
+                    self._owner = owner
+                    self._principal_sha256 = principal_sha256
+
+                def try_pin(self, hint: object) -> bool:
+                    if not self._enabled or self._owner is None:
+                        return False
+                    if getattr(hint, "scope_sha256", None) != self._scope_id:
+                        return False
+                    sender = getattr(self._owner, "send_kv_prefix_hint", None)
+                    if not callable(sender):
+                        return False
+                    try:
+                        return bool(
+                            sender(
+                                hint,
+                                model_id=self._model_id,
+                                scope_sha256=self._scope_id,
+                                generation=getattr(hint, "generation", None),
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                def revoke_hint(
+                    self,
+                    *,
+                    principal_sha256: str,
+                    scope_sha256: str,
+                    minimum_generation: int,
+                ) -> bool:
+                    if not self._enabled or self._owner is None or scope_sha256 != self._scope_id:
+                        return False
+                    revoker = getattr(self._owner, "revoke_kv_prefix_hint", None)
+                    if not callable(revoker):
+                        return False
+                    try:
+                        eff_principal = principal_sha256 or self._principal_sha256
+                        eff_gen = max(1, int(minimum_generation))
+                        return bool(
+                            revoker(
+                                principal_sha256=eff_principal,
+                                scope_sha256=scope_sha256,
+                                minimum_generation=eff_gen,
+                                model_id=self._model_id,
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                def revoke(self, scope_id: str, generation: int, *, principal_sha256: str = "") -> None:
+                    self.revoke_hint(
+                        principal_sha256=principal_sha256 or self._principal_sha256,
+                        scope_sha256=scope_id,
+                        minimum_generation=max(1, generation),
+                    )
+
+            from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+                principal_sha256_for as _kv_principal_sha256,
+                scope_sha256 as _kv_scope_sha256,
+            )
+
+            _kv_opt_in = os.environ.get("SONDER_KV_PREFIX_PREWARM_OPT_IN", "").strip() == "1"
+            _kv_model_id = str(_try_server_attr(server, "active_model_id", "") or os.environ.get("SONDER_MODEL", ""))
+            _kv_sink = _GatewayKvPrefixSink(
+                enabled=_kv_opt_in,
+                scope_id=_kv_scope_sha256(_kv_scope),
+                model_id=_kv_model_id,
+                owner=server if _kv_opt_in else None,
+                principal_sha256=_kv_principal_sha256(_kv_scope.account),
+            )
+            _kv_hook = NextPromptKvPrefixHook(
+                _kv_scope,
+                _kv_prepacker,
+                lambda: _FleetPressure("UNKNOWN", False, 0, 0, 0, epoch=0),
+                _kv_sink,
+            )
+            reprompt_service.bind_kv_prefix_hook(
+                _kv_hook,
+                _kv_scope,
+                authorized_scope=("local", _current_hook_project(), "default"),
+            )
+    except (OSError, ValueError):
+        pass
+    pending_idle_wakeup = [None]
+    active_wakeup_meta = [None]
+
+    def _poll_idle_wakeup_line():
+        envelope = reprompt_service.peek_idle_envelope()
+        if envelope is None:
+            pending_idle_wakeup[0] = None
+            return None
+        msg, _seq, _epochs = envelope
+        pending_idle_wakeup[0] = envelope
+        return msg.prompt
+
+    def _sanitize_tool_tag(raw_tool):
+        import unicodedata
+
+        from sonder_runtime.domain.next_prompt import has_credential_assignment
+
+        raw_text = str(raw_tool or "")
+        if has_credential_assignment(raw_text) or "://" in raw_text.lower():
+            return ""
+        text = "".join(
+            ch for ch in raw_text
+            if ch != "\u034f" and unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+        ).strip().lower()
+        cleaned = re.sub(r"[^a-z0-9_.-]+", "", text)[:64].strip("._-")
+        return cleaned
+
+    def _extract_last_turn_tool_and_outcome(
+        turn_session_id="",
+        *,
+        surfaces=("terminal/mcp",),
+        fallback_error=False,
+    ):
+        outcome = "error" if fallback_error else "ok"
+        try:
+            response = activity_tracker.latest()
+        except Exception:  # noqa: BLE001 - activity read never breaks a turn
+            return "", outcome
+        if not isinstance(response, dict):
+            return "", outcome
+        if response.get("surface") not in set(surfaces):
+            return "", outcome
+        if turn_session_id and response.get("session") != turn_session_id:
+            return "", outcome
+        resp_id = response.get("id")
+        if resp_id is not None and resp_id == last_consumed_activity_id[0]:
+            return "", outcome
+        if resp_id is not None:
+            last_consumed_activity_id[0] = resp_id
+        status = str(response.get("status") or "").strip().lower()
+        if status in ("error", "failed", "incomplete"):
+            outcome = "error"
+        last_tool = ""
+        last_tool_ok = None
+        for event in (response.get("events") or ()):
+            if not isinstance(event, dict) or event.get("kind") != "tool_call":
+                continue
+            tool_name = _sanitize_tool_tag(event.get("tool"))
+            if tool_name:
+                last_tool = tool_name
+                last_tool_ok = event.get("ok")
+        if last_tool_ok is False:
+            outcome = "error"
+        return last_tool, outcome
+
+    def _next_prompt_service(*, for_write: bool = False):
+        from sonder_runtime.adapters.persistence.next_prompt_store import JsonNextPromptStore
+        from sonder_runtime.application.prediction.next_prompt_service import NextPromptService
+        from sonder_runtime.platform import config as sonder_config
+        from sonder_runtime.platform.config_files import resolve_config_file
+        from sonder_runtime.platform.logging import Redactor, redactor_for_config
+
+        try:
+            home = server_paths.default_home()
+            toml_path = resolve_config_file(None, "SONDER_CONFIG", "sonder.toml", home)
+            secrets_path = resolve_config_file(None, "SONDER_SECRETS", "sonder.env", home)
+            cfg = sonder_config.load_config(toml_path, secrets_path=secrets_path)
+            redactor = redactor_for_config(cfg, env=os.environ)
+        except Exception:  # noqa: BLE001 - fail closed without config redactor for reads and writes
+            redactor = Redactor()
+            return NextPromptService(store=None, redactor=redactor.redact)
+        return NextPromptService(
+            store=JsonNextPromptStore(redactor=redactor),
+            redactor=redactor.redact,
+            enable_p6=(os.environ.get("SONDER_ENABLE_P6") == "1"),
+        )
+
+    def _record_next_turn(prompt_text, tool_name="", outcome="ok"):
+        try:
+            from sonder_runtime.application.prediction import TurnContext
+            from sonder_runtime.domain.next_prompt import derive_scope_id
+
+            prev = last_turn_ctx[0]
+            svc = _next_prompt_service(for_write=True)
+            scope_id = derive_scope_id(workspace_root)
+            if (
+                prev is not None
+                and prev.resolved_scope_id() == scope_id
+                and prompt_text
+                and not prompt_text.startswith("/")
+            ):
+                svc.observe_turn(prev, prompt_text)
+            if prompt_text and not prompt_text.startswith("/"):
+                last_turn_ctx[0] = TurnContext(
+                    last_prompt=prompt_text,
+                    last_tool=tool_name,
+                    outcome=outcome,
+                    scope_id=scope_id,
+                )
+        except Exception:  # noqa: BLE001 - next-prompt learning never breaks a turn
+            pass
+
+    def _composer_suggestions():
+        try:
+            from sonder_runtime.application.prediction import TurnContext
+            from sonder_runtime.domain.next_prompt import derive_scope_id
+
+            ctx_next = last_turn_ctx[0] or TurnContext(scope_id=derive_scope_id(workspace_root))
+            preds = _next_prompt_service(for_write=False).predict(ctx_next, top_k=3)
+            return _next_prompt_facade.composer_suggestion_texts(preds, min_confidence=0.55, limit=3)
+        except Exception:  # noqa: BLE001 - prediction never blocks input
+            return ()
+
+    def _turn_next_prompts():
+        if not (_machine_output.enabled(os.environ) or hasattr(sys.stdout, "raw_line")):
+            return None
+        try:
+            from sonder_runtime.application.prediction import TurnContext
+            from sonder_runtime.domain.next_prompt import derive_scope_id
+
+            ctx_next = last_turn_ctx[0] or TurnContext(scope_id=derive_scope_id(workspace_root))
+            preds = _next_prompt_service(for_write=False).predict(ctx_next, top_k=3)
+            return [item.as_dict() for item in preds]
+        except Exception:  # noqa: BLE001 - prediction never breaks turn output
+            return None
     # ``/workspace clear`` means the operator picks folders from now on: the
     # next work request asks rather than making a default folder again.
     default_workspace_declined = False
@@ -4085,6 +4503,8 @@ def main(*, machine_output=False):
         if text.lower() in ("none", "clear", "off"):
             server._clear_managed_repl_conversation()
             workspace_root = ""
+            reprompt_service.set_workspace_root(None)
+            reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
             default_workspace_declined = True
             print("workspace cleared; the next work request will ask for a directory")
             return
@@ -4094,6 +4514,8 @@ def main(*, machine_output=False):
             return
         server._clear_managed_repl_conversation()
         workspace_root = path
+        reprompt_service.set_workspace_root(workspace_root)
+        reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
         print("workspace: %s" % workspace_root)
         _queue_pending_workspace_work()
 
@@ -4113,6 +4535,8 @@ def main(*, machine_output=False):
             return
         server._clear_managed_repl_conversation()
         workspace_root = path
+        reprompt_service.set_workspace_root(workspace_root)
+        reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
         print("workspace: %s" % workspace_root)
         _queue_pending_workspace_work()
 
@@ -4168,6 +4592,8 @@ def main(*, machine_output=False):
             return False
         server._clear_managed_repl_conversation()
         workspace_root = str(created)
+        reprompt_service.set_workspace_root(workspace_root)
+        reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
         # A task held by an earlier question is superseded by this request.
         pending_workspace_work = ""
         print(_DEFAULT_WORKSPACE_LINE % workspace_root)
@@ -4226,8 +4652,15 @@ def main(*, machine_output=False):
         last_response = out
         last_run_source = _answer_only(out)
         last_turn_metrics = _latest_repl_turn_metrics(surfaces=("agent",))
+        work_error = _is_repl_error(out)
+        work_tool, work_outcome = _extract_last_turn_tool_and_outcome(
+            surfaces=("agent",),
+            fallback_error=work_error,
+        )
+        _record_next_turn(task, work_tool, work_outcome)
         _print_chat_result(out, started_at, label="Sonder work", indicator=indicator,
-                           metrics=last_turn_metrics)
+                           metrics=last_turn_metrics,
+                           next_prompts=_turn_next_prompts())
 
     def current_model():
         try:
@@ -4248,6 +4681,12 @@ def main(*, machine_output=False):
 
     def announce_interrupted_turn():
         nonlocal last_iid, last_response, last_run_source, last_turn_metrics
+        reprompt_service.pause("interrupted")
+        if pending_idle_wakeup[0] is not None:
+            woke_msg, _woke_seq, _woke_epochs = pending_idle_wakeup[0]
+            reprompt_service.release_wakeup(woke_msg.wakeup_id)
+            pending_idle_wakeup[0] = None
+        active_wakeup_meta[0] = None
         # Nothing from the cancelled turn may be rated, re-run, or reported as
         # the latest answer; clear the per-turn handles instead of leaving the
         # previous turn's attached to what the operator abandoned.
@@ -4640,73 +5079,105 @@ def main(*, machine_output=False):
             except KeyboardInterrupt:
                 announce_interrupted_turn()
             continue
-        attended = (not machine_output and _stdout_is_interactive()
-                    and _console_has_operator())
-        try:
-            prompt = ""
-            if attended:
-                _drain_notices()
-                status_kwargs = dict(
-                    context=_composer_context(session_id, project),
-                    model_override=active_model,
-                    permission=_permission_mode_snapshot(),
-                    project=project,
-                )
-                if _composer_available():
-                    # The raw composer draws the status line as its frame; one
-                    # empty line keeps the frame clear of what was printed last.
-                    print()
-                    prompt = _status_text(active_tier, width=_composer_frame_width(),
-                                          **status_kwargs)
-                else:
-                    status = _status_text(active_tier, **status_kwargs)
-                    # Plain mode prints the status line only when it changes.
-                    if not S.caps().plain or status != last_status:
+        if queued_next_prompt:
+            line = queued_next_prompt
+            queued_next_prompt = ""
+        else:
+            attended = (not machine_output and _stdout_is_interactive()
+                        and _console_has_operator())
+            try:
+                prompt = ""
+                if attended:
+                    _drain_notices()
+                    status_kwargs = dict(
+                        context=_composer_context(session_id, project),
+                        model_override=active_model,
+                        permission=_permission_mode_snapshot(),
+                        project=project,
+                    )
+                    if _composer_available():
+                        # The raw composer draws the status line as its frame; one
+                        # empty line keeps the frame clear of what was printed last.
                         print()
-                        print(status)
-                    last_status = status
-                    prompt = _readline_prompt(_prompt_glyph())
-            if reopen_quit_window[0]:
-                # The 2 s window is for the person at the keyboard. Redrawing
-                # the status line above may be slow (it reads runtime state),
-                # so the window restarts once the prompt is actually ready
-                # instead of being spent before it is shown. A Ctrl-C that
-                # lands during the redraw still counts from the first press.
-                reopen_quit_window[0] = False
-                last_interrupt[0] = time.monotonic()
-            line = _read_input(
-                prompt,
-                history=input_history,
-                composer=attended,
-                argument_completer=model_argument_completer,
-                # Bind this turn's session and project: the frame belongs to
-                # the prompt being read, even if a later turn rebinds them.
-                refresh_frame=(lambda session_id=session_id, project=project: _status_text(
-                    active_tier, width=_composer_frame_width(),
-                    context=_composer_context(session_id, project),
-                    model_override=active_model,
-                    permission=_permission_mode_snapshot(), project=project,
-                )) if attended else None,
-            )
-        except EOFError:
-            # Only a terminal needs the newline after the prompt; on a pipe
-            # (plain or NDJSON) it would be a stray trailing empty line.
-            if attended:
-                print()
-            break
-        except KeyboardInterrupt:
-            # Ctrl-C at the idle prompt: the first press clears the line, a
-            # second one within 2 s quits (P2-4).  Ctrl-D quits at once.
-            now = time.monotonic()
-            if not attended or now - last_interrupt[0] <= 2.0:
-                if not machine_output:
+                        prompt = _status_text(active_tier, width=_composer_frame_width(),
+                                              **status_kwargs)
+                    else:
+                        status = _status_text(active_tier, **status_kwargs)
+                        # Plain mode prints the status line only when it changes.
+                        if not S.caps().plain or status != last_status:
+                            print()
+                            print(status)
+                        last_status = status
+                        prompt = _readline_prompt(_prompt_glyph())
+                if reopen_quit_window[0]:
+                    # The 2 s window is for the person at the keyboard. Redrawing
+                    # the status line above may be slow (it reads runtime state),
+                    # so the window restarts once the prompt is actually ready
+                    # instead of being spent before it is shown. A Ctrl-C that
+                    # lands during the redraw still counts from the first press.
+                    reopen_quit_window[0] = False
+                    last_interrupt[0] = time.monotonic()
+                line = _read_input(
+                    prompt,
+                    history=input_history,
+                    composer=attended,
+                    argument_completer=model_argument_completer,
+                    suggestions=_composer_suggestions() if (attended and _composer_available()) else (),
+                    wakeup_poll=_poll_idle_wakeup_line if (attended and _composer_available()) else None,
+                    # Bind this turn's session and project: the frame belongs to
+                    # the prompt being read, even if a later turn rebinds them.
+                    refresh_frame=(lambda session_id=session_id, project=project: _status_text(
+                        active_tier, width=_composer_frame_width(),
+                        context=_composer_context(session_id, project),
+                        model_override=active_model,
+                        permission=_permission_mode_snapshot(), project=project,
+                    )) if attended else None,
+                )
+                woke_env = pending_idle_wakeup[0]
+                pending_idle_wakeup[0] = None
+                if woke_env is not None:
+                    woke_msg, woke_seq, woke_epochs = woke_env
+                    if line == woke_msg.prompt:
+                        if reprompt_service.ack_wakeup(
+                            woke_msg.wakeup_id,
+                            epochs=woke_epochs,
+                            sequence=woke_seq,
+                        ):
+                            active_wakeup_meta[0] = woke_msg.as_dict()
+                        else:
+                            # Stale wakeup after an epoch bump: drop cleanly.
+                            line = ""
+                            active_wakeup_meta[0] = None
+                    else:
+                        reprompt_service.release_wakeup(woke_msg.wakeup_id)
+                        active_wakeup_meta[0] = None
+                else:
+                    active_wakeup_meta[0] = None
+            except EOFError:
+                # Only a terminal needs the newline after the prompt; on a pipe
+                # (plain or NDJSON) it would be a stray trailing empty line.
+                if attended:
                     print()
                 break
-            last_interrupt[0] = now
-            reopen_quit_window[0] = True
-            print()
-            print(_paint("(Ctrl-C again or /exit to quit)", "muted"))
-            continue
+            except KeyboardInterrupt:
+                # Ctrl-C at the idle prompt: the first press clears the line, a
+                # second one within 2 s quits (P2-4).  Ctrl-D quits at once.
+                reprompt_service.pause("interrupted")
+                if pending_idle_wakeup[0] is not None:
+                    woke_msg, _woke_seq, _woke_epochs = pending_idle_wakeup[0]
+                    reprompt_service.release_wakeup(woke_msg.wakeup_id)
+                    pending_idle_wakeup[0] = None
+                active_wakeup_meta[0] = None
+                now = time.monotonic()
+                if not attended or now - last_interrupt[0] <= 2.0:
+                    if not machine_output:
+                        print()
+                    break
+                last_interrupt[0] = now
+                reopen_quit_window[0] = True
+                print()
+                print(_paint("(Ctrl-C again or /exit to quit)", "muted"))
+                continue
 
         # PowerShell 5.1 may prefix the first piped UTF-8 line with a BOM. Treat
         # it as transport framing so slash commands remain commands.
@@ -4720,7 +5191,8 @@ def main(*, machine_output=False):
                     if workspace_reply:
                         print(_paint("(interpreted as: %s)" % workspace_reply, "muted"))
                         line = workspace_reply
-                remember(line)
+                if active_wakeup_meta[0] is None:
+                    remember(line)
                 _maybe_live_reload()
 
                 # Natural-language command resolution: "show me your stats" -> /stats,
@@ -4799,16 +5271,104 @@ def main(*, machine_output=False):
                     elif cmd == "/logs":
                         _emit(_logs_command(arg))
                     elif cmd == "/status":
-                        if arg.strip().lower() == "pool":
+                        status_arg = arg.strip().lower()
+                        if status_arg == "pool":
                             _emit(server.status())
-                        elif arg.strip():
-                            print("usage: /status [pool]")
+                        elif status_arg == "acceleration":
+                            from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+                            from sonder_runtime.application.observability.acceleration_status import (
+                                format_acceleration_status,
+                            )
+                            from sonder_runtime.bootstrap.acceleration_status import (
+                                collect_acceleration_status,
+                            )
+
+                            _emit(format_acceleration_status(collect_acceleration_status(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                prepacker=_kv_prepacker_holder[0],
+                                pool=_ollama_pool.configured_pool(),
+                            )))
+                        elif status_arg == "prediction":
+                            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                                format_prediction_reprompt_status,
+                            )
+                            from sonder_runtime.bootstrap.prediction_reprompt_status import (
+                                collect_prediction_reprompt_status,
+                            )
+
+                            _emit(format_prediction_reprompt_status(collect_prediction_reprompt_status(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                next_prompt_service=_next_prompt_service(for_write=False),
+                            )))
+                        elif status_arg == "reprompt":
+                            from sonder_runtime.bootstrap.doctor_checks import (
+                                reprompt_prediction_doctor_summary,
+                            )
+                            from sonder_runtime.bootstrap.doctor_formatting import (
+                                format_reprompt_prediction_doctor_summary,
+                            )
+
+                            _emit(format_reprompt_prediction_doctor_summary(
+                                reprompt_prediction_doctor_summary(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    next_prompt_service=_next_prompt_service(for_write=False),
+                                    owner=_active_doctor_owner(),
+                                ),
+                                as_json=False,
+                            ))
+                        elif status_arg:
+                            print("usage: /status [pool|acceleration|prediction|reprompt]")
                         else:
                             print(_status_long(_status_state(
                                 active_tier, context=_composer_context(session_id, project),
                                 model_override=active_model,
                                 permission=_permission_mode_snapshot(), project=project,
                             ), _cols()))
+                    elif cmd == "/prewarm":
+                        pw_arg = arg.strip().lower()
+                        if pw_arg not in ("", "json", "--json"):
+                            _emit("usage: /prewarm [json]")
+                        else:
+                            from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+                            from sonder_runtime.application.observability.acceleration_status import (
+                                format_acceleration_status,
+                            )
+                            from sonder_runtime.bootstrap.acceleration_status import (
+                                collect_acceleration_status,
+                            )
+
+                            _emit(format_acceleration_status(
+                                collect_acceleration_status(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    prepacker=_kv_prepacker_holder[0],
+                                    pool=_ollama_pool.configured_pool(),
+                                ),
+                                as_json=pw_arg in ("json", "--json"),
+                            ))
+                    elif cmd == "/prediction":
+                        pr_arg = arg.strip().lower()
+                        if pr_arg not in ("", "json", "--json"):
+                            _emit("usage: /prediction [json]")
+                        else:
+                            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                                format_prediction_reprompt_status,
+                            )
+                            from sonder_runtime.bootstrap.prediction_reprompt_status import (
+                                collect_prediction_reprompt_status,
+                            )
+
+                            _emit(format_prediction_reprompt_status(
+                                collect_prediction_reprompt_status(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    next_prompt_service=_next_prompt_service(for_write=False),
+                                ),
+                                as_json=pr_arg in ("json", "--json"),
+                            ))
                     elif cmd == "/why":
                         # A diagnostic read over the resolver's own trace: which stage
                         # claimed (or refused) a plain-language turn, and on what
@@ -4974,7 +5534,14 @@ def main(*, machine_output=False):
                         _emit(_mode_command(arg.strip()))
                     elif cmd in ("/todo", "/task", "/tasks"):
                         text = arg.strip()
-                        if not text or text.lower() in ("list", "ls"):
+                        if text.lower() in ("--next", "next"):
+                            from sonder_runtime.domain.security.redaction import redact_text
+
+                            active_ledger = _try_active_task_ledger(server, project=project)
+                            snap = reprompt_service.actionable_next_snapshot(ledger=active_ledger)
+                            panel = str(snap.get("panel") or "Sonder actionable next\nStatus unavailable")
+                            _emit(redact_text(panel))
+                        elif not text or text.lower() in ("list", "ls"):
                             _emit(server.task_list(project=project))
                         else:
                             action, _, rest = text.partition(" ")
@@ -5036,6 +5603,21 @@ def main(*, machine_output=False):
                         _emit(server.memory_quality_report())
                     elif cmd == "/qualityfix":
                         _emit(server.memory_quality_repair(apply=(arg.strip().lower() == "apply")))
+                    elif cmd in ("/memorycandidates", "/promotions"):
+                        from sonder_runtime.bootstrap.app import built_default_app
+
+                        app_graph = built_default_app()
+                        mem_facade = getattr(app_graph, "memory", None)
+                        preview_fn = getattr(mem_facade, "preview_stored_promotion_candidates", None)
+                        _emit(
+                            _repl_promotions_command(
+                                arg,
+                                project=project or "",
+                                preview_fn=preview_fn,
+                                authenticated_owner=_repl_console_owner(),
+                                is_admin=_repl_is_promotions_admin(),
+                            )
+                        )
                     elif cmd in ("/privacy", "/privacyreview", "/privacyfix", "/embeddings", "/embedfix"):
                         _emit(server.control_command(line, session=session_id, project=project))
                     elif cmd in ("/emotion", "/emotions", "/vectors", "/mood"):
@@ -5052,7 +5634,13 @@ def main(*, machine_output=False):
                         _emit(_recovery_command(session_id, workspace_root, arg))
                     elif cmd == "/recovery":
                         _emit(_recovery_posture_command())
-                    elif cmd in ("/agents", "/masterstatus"):
+                    elif cmd == "/agents":
+                        _emit(
+                            server.agents_command(arg, project=project)
+                            if arg.strip()
+                            else server.master_status()
+                        )
+                    elif cmd == "/masterstatus":
                         _emit(server.master_status())
                     elif cmd == "/fanouts":
                         _emit(_fanout_recent_command(arg))
@@ -5062,6 +5650,288 @@ def main(*, machine_output=False):
                         _emit(server.control_command(line, session=session_id, project=project))
                     elif cmd in ("/agentretry", "/retryagent"):
                         _emit(server.control_command(line, session=session_id, project=project))
+                    elif cmd == "/next":
+                        from sonder_runtime.application.prediction import TurnContext
+                        from sonder_runtime.domain.next_prompt import derive_scope_id
+
+                        parsed_next = _next_prompt_facade.parse_next_command(arg)
+                        if parsed_next.action == "usage":
+                            _emit(parsed_next.error)
+                        elif parsed_next.action == "observe":
+                            scope_next = derive_scope_id(workspace_root)
+                            ctx_observe = last_turn_ctx[0]
+                            if ctx_observe is None or ctx_observe.resolved_scope_id() != scope_next:
+                                ctx_observe = TurnContext(scope_id=scope_next)
+                            recorded = _next_prompt_facade.record_choice(
+                                parsed_next,
+                                _next_prompt_service(for_write=True),
+                                ctx_observe,
+                            )
+                            _emit("Target choice recorded." if recorded else "Target choice was not recorded.")
+                        else:
+                            scope_next = derive_scope_id(workspace_root)
+                            ctx_next = last_turn_ctx[0] or TurnContext(scope_id=scope_next)
+                            if ctx_next.resolved_scope_id() != scope_next:
+                                ctx_next = TurnContext(scope_id=scope_next)
+                            want_k = 5 if parsed_next.action in ("exec", "preview") else 3
+                            next_svc = _next_prompt_service()
+                            preds = next_svc.predict(ctx_next, top_k=want_k)
+                            if parsed_next.action in ("list", "json", "preview"):
+                                from sonder_runtime.adapters.workspace_git_signal import (
+                                    collect_workspace_signal,
+                                )
+                                from sonder_runtime.domain.p5_2_workspace_predictor import (
+                                    EMPTY as _EMPTY_WS_SIGNAL,
+                                )
+
+                                try:
+                                    ws_sig = collect_workspace_signal(
+                                        workspace_root,
+                                        allowed_root=workspace_root,
+                                        redactor=getattr(next_svc, "_redactor", None),
+                                    )
+                                except Exception:  # noqa: BLE001 - degrade cleanly to EMPTY
+                                    ws_sig = _EMPTY_WS_SIGNAL
+                            if parsed_next.action in ("list", "json"):
+                                dag_ready = tuple(reprompt_service.dag_status().get("ready") or ())
+                                forecast = next_svc.forecast_action(
+                                    ctx_next,
+                                    ready_nodes=dag_ready,
+                                    workspace=ws_sig,
+                                )
+                                _emit(
+                                    _next_prompt_facade.render_predictions(
+                                        preds,
+                                        as_json=(parsed_next.action == "json"),
+                                        forecast=forecast,
+                                        p5_snapshot_present=(
+                                            bool(next_svc.p5_snapshot(scope_next))
+                                            if parsed_next.action == "json"
+                                            else None
+                                        ),
+                                    )
+                                )
+                            elif parsed_next.action == "preview":
+                                chosen = _next_prompt_facade.select_prediction(preds, parsed_next.index or 0)
+                                if chosen is None:
+                                    _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
+                                else:
+                                    dag_ready = tuple(reprompt_service.dag_status().get("ready") or ())
+                                    cp_proj = None
+                                    active_ledger = _try_active_task_ledger(server, project=project)
+                                    if active_ledger is not None:
+                                        try:
+                                            from sonder_runtime.domain.task_critical_path import (
+                                                TaskCriticalPathAnalyzer,
+                                                TaskScope,
+                                            )
+
+                                            cp_scope = TaskScope(
+                                                account="local",
+                                                project=str(project or "default"),
+                                                goal=str(getattr(active_ledger, "goal_id", "") or "default"),
+                                            )
+                                            cp_proj = TaskCriticalPathAnalyzer(cp_scope).analyze(
+                                                cp_scope, active_ledger, revision=0
+                                            )
+                                        except Exception:
+                                            cp_proj = None
+                                    slot_targets = next_svc.rank_target_slots(
+                                        ctx_next,
+                                        limit=5,
+                                        ready_nodes=dag_ready,
+                                        workspace=ws_sig,
+                                        critical_path_projection=cp_proj,
+                                    )
+                                    _emit(
+                                        _next_prompt_facade.render_prediction_preview(
+                                            chosen,
+                                            target_candidates=slot_targets,
+                                        )
+                                    )
+                            elif parsed_next.action == "exec":
+                                import unicodedata
+
+                                chosen = _next_prompt_facade.select_prediction(preds, parsed_next.index or 0)
+                                visible_prompt = (
+                                    "".join(
+                                        ch for ch in chosen.prompt
+                                        if ch != "\u034f" and unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"}
+                                    ).lstrip()
+                                    if chosen is not None
+                                    else ""
+                                )
+                                if chosen is None:
+                                    _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
+                                elif _looks_like_slash_command(visible_prompt) or visible_prompt.startswith("/"):
+                                    _emit("refused predicted prompt: slash commands cannot be auto-queued")
+                                else:
+                                    _emit(f"(running predicted prompt #{parsed_next.index}: {S.safe_text(chosen.prompt)})")
+                                    queued_next_prompt = chosen.prompt
+                    elif cmd == "/reprompt":
+                        parsed_rp = _reprompt_watch_facade.parse_reprompt_command(arg)
+                        if parsed_rp.action == "usage":
+                            _emit(parsed_rp.error)
+                        elif parsed_rp.action == "status":
+                            from sonder_runtime.bootstrap.doctor_checks import (
+                                reprompt_prediction_doctor_summary,
+                            )
+                            from sonder_runtime.bootstrap.doctor_formatting import (
+                                format_reprompt_prediction_doctor_summary,
+                            )
+
+                            rp_state = (
+                                reprompt_service.reprompt_status_details()
+                                if parsed_rp.details
+                                else reprompt_service.reprompt_status()
+                            )
+                            rp_diag = reprompt_prediction_doctor_summary(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                next_prompt_service=_next_prompt_service(for_write=False),
+                                owner=_active_doctor_owner(),
+                            )
+                            _emit(_reprompt_watch_facade.render_reprompt_status(rp_state))
+                            _emit(format_reprompt_prediction_doctor_summary(rp_diag, as_json=False))
+                        elif parsed_rp.action == "json":
+                            from sonder_runtime.bootstrap.doctor_checks import (
+                                reprompt_prediction_doctor_summary,
+                            )
+                            from sonder_runtime.bootstrap.doctor_formatting import (
+                                scrub_doctor_payload,
+                            )
+
+                            rp_payload = dict(reprompt_service.reprompt_status())
+                            rp_payload["diagnostics"] = scrub_doctor_payload(
+                                reprompt_prediction_doctor_summary(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    next_prompt_service=_next_prompt_service(for_write=False),
+                                    owner=_active_doctor_owner(),
+                                )
+                            )
+                            _emit(_reprompt_watch_facade.render_reprompt_status(rp_payload, as_json=True))
+                        elif parsed_rp.action == "arm":
+                            obj = parsed_rp.objective
+                            if not obj and last_turn_ctx[0] is not None:
+                                obj = str(getattr(last_turn_ctx[0], "last_prompt", "") or "")
+                            if not obj:
+                                _emit(_reprompt_watch_facade.REPROMPT_USAGE)
+                            else:
+                                st = reprompt_service.arm(obj, max_reprompts=parsed_rp.max_reprompts)
+                                _emit(_reprompt_watch_facade.render_reprompt_status(st))
+                        elif parsed_rp.action == "pause":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.pause("paused")))
+                        elif parsed_rp.action == "resume":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.resume()))
+                        elif parsed_rp.action == "cancel":
+                            try:
+                                _next_prompt_service(for_write=True).reset_session()
+                            except Exception:  # noqa: BLE001 - session reset must not block cancel
+                                pass
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.cancel()))
+                        elif parsed_rp.action == "clear_dag":
+                            reprompt_service.clear_dag()
+                            _emit("Subgoal DAG cleared.")
+                    elif cmd == "/watch":
+                        parsed_w = _reprompt_watch_facade.parse_watch_command(arg)
+                        if parsed_w.action == "usage":
+                            _emit(parsed_w.error)
+                        elif parsed_w.action == "status":
+                            _emit(_reprompt_watch_facade.render_watch_status(reprompt_service.list_watches()))
+                        elif parsed_w.action == "json":
+                            _emit(_reprompt_watch_facade.render_watch_status(reprompt_service.list_watches(), as_json=True))
+                        elif parsed_w.action == "cancel":
+                            removed = reprompt_service.cancel_watch(parsed_w.watch_id)
+                            _emit(f"watches cancelled: {removed}")
+                        else:
+                            try:
+                                if parsed_w.action == "ci":
+                                    ci_repo = parsed_w.repo
+                                    ci_branch = parsed_w.branch
+                                    ci_sha = parsed_w.head_sha
+                                    if not ci_repo or not ci_branch:
+                                        from sonder_runtime.adapters.ci_watch_runner import resolve_git_ci_context
+
+                                        det_repo, det_branch, det_sha = resolve_git_ci_context(workspace_root)
+                                        ci_repo = ci_repo or det_repo
+                                        ci_branch = ci_branch or det_branch
+                                        ci_sha = ci_sha or (
+                                            det_sha
+                                            if (not parsed_w.repo and (not parsed_w.branch or ci_branch == det_branch))
+                                            else ""
+                                        )
+                                    if not ci_repo or not ci_branch:
+                                        _emit(_reprompt_watch_facade.WATCH_CI_REMEDIATION_HINT)
+                                        continue
+                                    spec = reprompt_service.add_ci_watch(
+                                        repo=ci_repo,
+                                        branch=ci_branch,
+                                        head_sha=ci_sha,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                elif parsed_w.action == "task":
+                                    spec = reprompt_service.add_task_watch(
+                                        parsed_w.task_id,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                elif parsed_w.action == "file":
+                                    if workspace_root:
+                                        reprompt_service.set_workspace_root(workspace_root)
+                                    spec = reprompt_service.add_file_watch(
+                                        parsed_w.relpath,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                else:
+                                    spec = reprompt_service.add_timer_watch(
+                                        parsed_w.delay_seconds,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                _emit(f"watch armed: [{spec.watch_id}] {spec.kind}")
+                            except ValueError as exc:
+                                _emit(f"watch refused: {exc}")
+                    elif cmd == "/hooks":
+                        hooks_arg = arg.strip()
+                        if not hooks_arg or hooks_arg in ("help", "?"):
+                            _emit("usage: /hooks list | status | explain <kind> | add <id> <kind> [tasks=...] [interval=N] [summary=...] | remove <id>")
+                        elif hooks_arg.lower() == "status":
+                            rp_sum = reprompt_service.reprompt_hooks_status_summary(
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                            )
+                            if rp_sum.get("authorized") is False:
+                                _emit("hooks status: unauthorized_scope (masked)")
+                            else:
+                                _emit(
+                                    "hooks status=%s watches=%s pending=%s delivered=%s "
+                                    "expired=%s dag_nodes=%s recipes=%s dispatched=%s"
+                                    % (
+                                        rp_sum.get("status"),
+                                        rp_sum.get("active_watches"),
+                                        rp_sum.get("pending_wakeups"),
+                                        rp_sum.get("delivered_wakeups"),
+                                        rp_sum.get("expired_watches"),
+                                        rp_sum.get("task_dag_nodes"),
+                                        rp_sum.get("recipe_count"),
+                                        rp_sum.get("dispatched_hooks"),
+                                    )
+                                )
+                        else:
+                            try:
+                                hooks_line = f"/hooks {hooks_arg}"
+                                _emit(
+                                    reprompt_service.reprompt_recipe(
+                                        principal="local",
+                                        project=str(workspace_root or "default"),
+                                        goal="default",
+                                        line=hooks_line,
+                                    )
+                                )
+                            except (PermissionError, ValueError, RuntimeError) as exc:
+                                _emit(f"hooks refused: {exc}")
                     elif cmd == "/tools":
                         _emit(_tools_command(arg))
                     elif cmd == "/test":
@@ -5088,6 +5958,7 @@ def main(*, machine_output=False):
                         ))
                     elif cmd in (
                         "/runtime", "/models", "/mcp", "/convergence",
+                        "/providers",
                         "/update", "/updatecheck", "/updatesource",
                         "/stash", "/runtime-stash",
                         "/hardware", "/training", "/weighttraining",
@@ -5371,7 +6242,9 @@ def main(*, machine_output=False):
                         if n is not None:
                             _run_train(n)
                     elif cmd == "/new":
+                        _previous_session_id = session_id
                         server._clear_managed_repl_conversation()
+                        _retire_replaced_repl_session(_previous_session_id)
                         session_id = memory_store.new_id()
                         last_iid = None
                         last_response = None
@@ -5528,6 +6401,8 @@ def main(*, machine_output=False):
                             # Path already named the folder - consume it instead of asking.
                             server._clear_managed_repl_conversation()
                             workspace_root = embedded_path
+                            reprompt_service.set_workspace_root(workspace_root)
+                            reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
                             print("workspace: %s" % workspace_root)
                             task = remainder or line
                             if remainder:
@@ -5545,7 +6420,7 @@ def main(*, machine_output=False):
                 indicator = _begin_chat_turn()
                 from sonder_runtime.application.chat import stream_sink as _repl_stream_sink
                 expose_repl_reasoning = bool(
-                    getattr(server, "reasoning_exposure_enabled", lambda: False)()
+                    _try_server_attr(server, "reasoning_exposure_enabled", lambda: False)()
                 )
                 repl_live = _make_repl_live_stream(
                     indicator, expose_reasoning=expose_repl_reasoning,
@@ -5557,29 +6432,63 @@ def main(*, machine_output=False):
                                             session=session_id, project=project,
                                             tier=active_tier or "", model_override=active_model or "",
                                             location_consent=location_consent)
-                except BaseException:
+                except BaseException as exc:
                     if indicator is not None:
                         indicator.stop()
                     # A cancelled (Ctrl-C) or failed turn still shows the
                     # word its live stream was holding back.
                     _live_release(repl_live)
+                    if isinstance(exc, Exception):
+                        err_tool, _err_outcome = _extract_last_turn_tool_and_outcome(
+                            session_id, fallback_error=True,
+                        )
+                        _record_next_turn(line, err_tool, "error")
                     raise
                 last_turn_metrics = _latest_repl_turn_metrics(session_id)
                 if _is_repl_error(out):
                     # One label; the error header and footer say it failed
                     # (P1-4: never "Sonder error · error").
+                    turn_tool, _turn_outcome = _extract_last_turn_tool_and_outcome(
+                        session_id, fallback_error=True,
+                    )
+                    _record_next_turn(line, turn_tool, "error")
+                    wakeup_meta = active_wakeup_meta[0]
+                    active_wakeup_meta[0] = None
+                    lifecycle_hooks.dispatch("turn.failed", {"outcome": "error"})
                     _print_chat_result(out, started_at, label="Sonder", error=True,
                                        indicator=indicator, metrics=last_turn_metrics,
-                                       live_stream=repl_live)
+                                       live_stream=repl_live,
+                                       next_prompts=_turn_next_prompts(),
+                                       wakeup=wakeup_meta)
                     continue
 
                 last_iid = server.parse_interaction_id(out)
                 last_response = out
                 last_run_source = _answer_only(out)
                 cleaned = _strip_footer(out)
+                turn_tool, turn_outcome = _extract_last_turn_tool_and_outcome(
+                    session_id, fallback_error=False,
+                )
+                _record_next_turn(line, turn_tool, turn_outcome)
+                wakeup_meta = active_wakeup_meta[0]
+                active_wakeup_meta[0] = None
+                lifecycle_hooks.dispatch("turn.completed", {"outcome": turn_outcome})
                 _print_chat_result(cleaned, started_at, offer_feedback=bool(last_iid),
                                    indicator=indicator, interaction_id=last_iid,
-                                   metrics=last_turn_metrics, live_stream=repl_live)
+                                   metrics=last_turn_metrics, live_stream=repl_live,
+                                   next_prompts=_turn_next_prompts(),
+                                   wakeup=wakeup_meta)
+                if not queued_next_prompt:
+                    envelope = reprompt_service.peek_idle_envelope()
+                    if envelope is not None:
+                        next_w, seq, epochs = envelope
+                        if reprompt_service.ack_wakeup(
+                            next_w.wakeup_id,
+                            epochs=epochs,
+                            sequence=seq,
+                        ):
+                            queued_next_prompt = next_w.prompt
+                            active_wakeup_meta[0] = next_w.as_dict()
         except KeyboardInterrupt:
             # Ctrl-C during a turn cancels that turn (its cancellation
             # scope was cancelled by the signal handler) and returns to
@@ -5587,6 +6496,12 @@ def main(*, machine_output=False):
             announce_interrupted_turn()
             continue
 
+    reprompt_service.close()
+    if _kv_prepacker_holder[0] is not None:
+        try:
+            _kv_prepacker_holder[0].close()
+        except OSError:
+            pass
     if ndjson_writer is not None:
         ndjson_writer.close()
         sys.stdout = previous_stdout

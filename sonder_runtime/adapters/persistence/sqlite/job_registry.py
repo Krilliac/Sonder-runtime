@@ -1744,4 +1744,167 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     )
 
 
-__all__ = ["JobRecoveryReport", "SQLiteDurableJobRegistry", "initialize_schema"]
+def _strip_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _validate_jobs_db_path(
+    db_path: Path,
+    *,
+    allowed_root: Path | None,
+    reject_sidecars: bool,
+) -> tuple[str, str]:
+    import os
+    import stat
+
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    abs_db = db_path.absolute()
+    base_root = (allowed_root or abs_db.parent).absolute()
+    for item in (base_root, *base_root.parents, abs_db, *abs_db.parents):
+        try:
+            anc = os.lstat(str(item))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(anc.st_mode) or bool(getattr(anc, "st_file_attributes", 0) & reparse):
+            raise OSError("indirect path segment rejected")
+    root_real = os.path.realpath(str(base_root))
+    root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    db_real = os.path.realpath(str(abs_db))
+    if not db_real.startswith(root_prefix):
+        raise OSError("jobs database escapes allowed root")
+    meta = os.lstat(db_real)
+    if stat.S_ISLNK(meta.st_mode) or bool(getattr(meta, "st_file_attributes", 0) & reparse) or not stat.S_ISREG(meta.st_mode):
+        raise OSError("jobs database must be a regular file")
+    if reject_sidecars:
+        for suffix in ("-wal", "-shm", "-journal"):
+            sc_real = os.path.realpath(db_real + suffix)
+            if not sc_real.startswith(root_prefix):
+                raise OSError("jobs sidecar escapes allowed root")
+            try:
+                os.lstat(sc_real)
+            except FileNotFoundError:
+                continue
+            raise FileExistsError(f"jobs snapshot has SQLite sidecar {suffix}")
+    clean_db = _strip_extended_prefix(db_real)
+    if "\\?\\" in clean_db:
+        raise OSError("extended Windows path rejected")
+    if not db_real.startswith(root_prefix):
+        raise OSError("jobs database escapes allowed root")
+    return clean_db, root_prefix
+
+
+def read_unsettled_jobs_readonly(
+    db_path: Path,
+    limit: int = 50,
+    *,
+    allowed_root: Path | None = None,
+    has_sidecar: bool = False,
+) -> tuple[list[tuple[object, ...]], bool]:
+    """Read unsettled ``durable_job`` rows strictly read-only (zero WAL/schema writes)."""
+    clean_db, root_prefix = _validate_jobs_db_path(
+        db_path,
+        allowed_root=allowed_root,
+        reject_sidecars=not has_sidecar,
+    )
+    if not clean_db.startswith(_strip_extended_prefix(root_prefix)):
+        raise OSError("jobs database escapes allowed root")
+    uri_flags = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + uri_flags, uri=True)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='durable_job'"
+        ).fetchone()
+        if found is None:
+            return [], False
+        rows = conn.execute(
+            "SELECT job_id, status, revision, worker_id, lease_until,"
+            " process_id, process_group_id, metadata_json"
+            " FROM durable_job"
+            " WHERE status NOT IN ('succeeded', 'failed', 'cancelled')"
+            " ORDER BY updated_at DESC, job_id DESC"
+            " LIMIT ?",
+            (max(1, int(limit)) + 1,),
+        ).fetchall()
+    finally:
+        conn.close()
+    truncated = len(rows) > limit
+    return rows[:limit], truncated
+
+
+def read_job_by_id_readonly(
+    db_path: Path,
+    job_id: str,
+    *,
+    allowed_root: Path | None = None,
+    has_sidecar: bool = False,
+) -> tuple[object, ...] | None:
+    """Read one ``durable_job`` row by exact ``job_id`` strictly read-only."""
+    clean_db, root_prefix = _validate_jobs_db_path(
+        db_path,
+        allowed_root=allowed_root,
+        reject_sidecars=not has_sidecar,
+    )
+    if not clean_db.startswith(_strip_extended_prefix(root_prefix)):
+        raise OSError("jobs database escapes allowed root")
+    uri_flags = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + uri_flags, uri=True)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='durable_job'"
+        ).fetchone()
+        if found is None:
+            return None
+        row = conn.execute(
+            "SELECT job_id, status, revision, worker_id, lease_until,"
+            " process_id, process_group_id, metadata_json"
+            " FROM durable_job"
+            " WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def mark_job_interrupted_cas(
+    db_path: Path,
+    job_id: str,
+    expected_status: str,
+    expected_revision: int,
+    *,
+    allowed_root: Path | None = None,
+) -> bool:
+    """Compare-and-set transition one durable job to ``interrupted`` via ``?mode=rw``."""
+    clean_db, root_prefix = _validate_jobs_db_path(
+        db_path,
+        allowed_root=allowed_root,
+        reject_sidecars=False,
+    )
+    if not clean_db.startswith(_strip_extended_prefix(root_prefix)):
+        raise OSError("jobs database escapes allowed root")
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + "?mode=rw", uri=True)
+    try:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE durable_job"
+                " SET status = 'interrupted', revision = revision + 1, updated_at = ?"
+                " WHERE job_id = ? AND status = ? AND revision = ?",
+                (_now(), job_id, expected_status, expected_revision),
+            )
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+__all__ = [
+    "JobRecoveryReport",
+    "SQLiteDurableJobRegistry",
+    "initialize_schema",
+    "mark_job_interrupted_cas",
+    "read_job_by_id_readonly",
+    "read_unsettled_jobs_readonly",
+]

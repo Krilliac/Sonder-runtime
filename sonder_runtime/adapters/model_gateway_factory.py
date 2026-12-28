@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from ..application.ports.model_gateway import ModelGateway
 from ..domain.common.errors import InvalidInput
+from .fleet_admission import PressureGateway
 from .provider_bindings import ProviderBindings, provider_bindings_from_env
 from .provider_dispatch.gateway import ProviderDispatchGateway
 
@@ -33,6 +34,7 @@ def build_model_gateway(
     embedding_provider: object = None,
     backend: str | None = None,
     fallback_observer: FallbackObserver | None = None,
+    pressure_source: Callable[[], str] | None = None,
 ) -> ModelGateway:
     """Construct the configured direct or tier-dispatching model gateway.
 
@@ -101,14 +103,17 @@ def build_model_gateway(
                 fallback_id=target,
                 observer=fallback_observer,
             )
+    transport: ModelGateway
     if len(gateways) == 1:
-        return next(iter(gateways.values()))
-    return ProviderDispatchGateway(
-        providers=gateways,
-        tier_providers=selected.tier_providers,
-        default_generation_provider=selected.default_generation_provider,
-        embedding_provider=selected.embedding_provider,
-    )
+        transport = next(iter(gateways.values()))
+    else:
+        transport = ProviderDispatchGateway(
+            providers=gateways,
+            tier_providers=selected.tier_providers,
+            default_generation_provider=selected.default_generation_provider,
+            embedding_provider=selected.embedding_provider,
+        )
+    return PressureGateway(transport, pressure_source) if pressure_source is not None else transport
 
 
 __all__ = ["build_model_gateway"]

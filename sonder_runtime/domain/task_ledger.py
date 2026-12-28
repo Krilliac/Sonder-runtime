@@ -170,6 +170,86 @@ class TaskLedger:
             }
         return tuple(batches)
 
+    def schedule_projection(
+        self,
+        *,
+        max_fanout: int = 8,
+        runnable_statuses: frozenset[str] = RUNNABLE_TASK_STATUSES,
+        completed_statuses: frozenset[str] = COMPLETED_TASK_STATUSES,
+    ) -> dict[str, object]:
+        """Return a deterministic, bounded dispatch-readiness projection."""
+        ready = self.ready_items(
+            max_fanout=max_fanout,
+            runnable_statuses=runnable_statuses,
+            completed_statuses=completed_statuses,
+        )
+        blocked = self.blocked_dependencies(
+            runnable_statuses=runnable_statuses,
+            completed_statuses=completed_statuses,
+        )
+        batches = self.dependency_batches(max_fanout=max_fanout)
+        return {
+            "max_fanout": max_fanout,
+            "ready_items": [item.task_id for item in ready],
+            "blocked_dependencies": {
+                task_id: list(deps) for task_id, deps in sorted(blocked.items())
+            },
+            "dependency_batches": [list(batch) for batch in batches],
+        }
+
+    def schedule_summary_v1(
+        self,
+        *,
+        max_fanout: int = 8,
+        runnable_statuses: frozenset[str] = RUNNABLE_TASK_STATUSES,
+        completed_statuses: frozenset[str] = COMPLETED_TASK_STATUSES,
+    ) -> dict[str, object]:
+        """Return content-free ``sonder.task-schedule-summary.v1`` telemetry.
+
+        Omits raw task titles, IDs, and replan reasons. ``schedule_digest``
+        binds both the canonical ledger digest and ``max_fanout``.
+        """
+        projection = self.schedule_projection(
+            max_fanout=max_fanout,
+            runnable_statuses=runnable_statuses,
+            completed_statuses=completed_statuses,
+        )
+        ready_items = projection["ready_items"]
+        blocked_deps = projection["blocked_dependencies"]
+        batches = projection["dependency_batches"]
+        ready_count = len(ready_items) if isinstance(ready_items, list) else 0
+        blocked_count = len(blocked_deps) if isinstance(blocked_deps, dict) else 0
+        batch_count = len(batches) if isinstance(batches, list) else 0
+        digest_input = json.dumps(
+            {"ledger_digest": self.digest(), "max_fanout": max_fanout},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return {
+            "schema": "sonder.task-schedule-summary.v1",
+            "ready_count": ready_count,
+            "blocked_count": blocked_count,
+            "batch_count": batch_count,
+            "max_fanout": max_fanout,
+            "schedule_digest": hashlib.sha256(digest_input).hexdigest(),
+        }
+
+    def critical_path_projection(
+        self,
+        *,
+        account: str,
+        project: str,
+        revision: int = 0,
+        max_fanout: int = 8,
+    ) -> dict[str, object]:
+        """Return an additive critical-path ranked projection without altering legacy schema."""
+        from .task_critical_path import TaskCriticalPathAnalyzer, TaskScope
+
+        scope = TaskScope(account=account, project=project, goal=self.goal_id)
+        analyzer = TaskCriticalPathAnalyzer(scope)
+        projection = analyzer.analyze(scope, self, revision=revision)
+        return projection.to_dict(max_fanout=max_fanout)
+
 
 def build_task_ledger(
     goal_id: str,

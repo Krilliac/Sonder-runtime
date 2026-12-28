@@ -8,6 +8,7 @@ Commands:
     preflight     run startup checks and report without binding
     doctor        consolidated read-only runtime health report
     status        local runtime/build/schema status
+    next-prompt   predict ranked read-only follow-up prompts
     diagnostics   privacy-safe diagnostic bundle (redacted)
     config        show the effective redacted configuration
     migrate       apply pending schema migrations
@@ -31,7 +32,9 @@ import io
 import json
 import os
 import re
+import stat
 import sys
+from pathlib import Path
 
 from sonder_runtime.adapters.persistence.migrations import STORE_NAMES
 from sonder_runtime.domain.artifact_mobility_label import is_public_mobility_label
@@ -414,7 +417,25 @@ def cmd_preflight(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _configure_typed_inference_endpoint(config, bind_ca_bundle=False)
     report = _run_preflight(
@@ -424,19 +445,414 @@ def cmd_preflight(args) -> int:
     return 0 if report.ok else 1
 
 
+def _config_redactor(config):
+    """Build a redactor covering ``Redactor`` plus all non-blank ``config.secrets`` fields."""
+    import dataclasses
+
+    base_redactor = _redactor_for_config(config)
+    extra_secrets: set[str] = set()
+    secrets_obj = getattr(config, "secrets", None)
+    if secrets_obj is not None:
+        if dataclasses.is_dataclass(secrets_obj) and not isinstance(secrets_obj, type):
+            for item in dataclasses.fields(secrets_obj):
+                val = getattr(secrets_obj, item.name, "")
+                if isinstance(val, str) and val.strip():
+                    extra_secrets.add(val)
+        elif isinstance(getattr(secrets_obj, "__dict__", None), dict):
+            for val in vars(secrets_obj).values():
+                if isinstance(val, str) and val.strip():
+                    extra_secrets.add(val)
+    ordered_extra = tuple(sorted(extra_secrets, key=len, reverse=True))
+
+    class _CompositeRedactor:
+        def redact(self, text: str) -> str:
+            out = text
+            for val in ordered_extra:
+                if val in out:
+                    out = out.replace(val, "[REDACTED]")
+            return base_redactor.redact(out)
+
+    return _CompositeRedactor()
+
+
+def cmd_next_prompt(args) -> int:
+    """Predict ranked, redacted next-prompt candidates (strictly read-only)."""
+    from sonder_runtime.adapters.persistence.next_prompt_store import JsonNextPromptStore
+    from sonder_runtime.application.prediction.next_prompt_service import NextPromptService
+    from sonder_runtime.domain.next_prompt import MAX_TOP_K, TurnContext
+    from sonder_runtime.interfaces.repl.facades.next_prompt import render_predictions
+
+    raw_top_k = getattr(args, "top_k", None)
+    top_k = 3 if raw_top_k is None else int(raw_top_k)
+    if top_k < 1 or top_k > MAX_TOP_K:
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_arguments",
+                            "message": f"--top-k must be between 1 and {MAX_TOP_K}",
+                            "hint": f"pass --top-k with an integer from 1 to {MAX_TOP_K}",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(f"error: --top-k must be between 1 and {MAX_TOP_K}", file=sys.stderr)
+        return 2
+    try:
+        config = _load_config(args)
+    except sonder_config.ConfigError as exc:
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
+        return 2
+    _configure_typed_home(config)
+    redactor = _config_redactor(config)
+    store = JsonNextPromptStore(redactor=redactor)
+    service = NextPromptService(store=store, redactor=redactor.redact)
+    ctx = TurnContext(
+        last_prompt=str(getattr(args, "prompt", "") or ""),
+        last_tool=str(getattr(args, "last_tool", "") or ""),
+        outcome=str(getattr(args, "outcome", "ok") or "ok"),
+    )
+    preds = service.predict(ctx, top_k=top_k)
+    if getattr(args, "json", False):
+        _emit({"predictions": [item.as_dict() for item in preds]}, as_json=True)
+    else:
+        print(render_predictions(preds))
+    return 0
+
+
+def _operator_home(config) -> Path:
+    state_cfg = getattr(config, "state", None)
+    raw_home = getattr(state_cfg, "home", None)
+    if raw_home:
+        return Path(raw_home)
+    return runtime_paths.default_home()
+
+
+_LOOPBACK_SERVER_HOSTS = {
+    "127.0.0.1": "127.0.0.1",
+    "0.0.0.0": "127.0.0.1",
+    "::1": "::1",
+    "::": "::1",
+    "[::1]": "::1",
+    "localhost": "localhost",
+}
+_LOOPBACK_URL_HOSTS = {
+    "127.0.0.1": "127.0.0.1",
+    "::1": "::1",
+    "localhost": "localhost",
+}
+
+
+def _resolve_loopback_target(config=None) -> tuple[str, str, int] | None:
+    """Resolve strictly literal loopback ``(scheme, host, port)`` or ``None``."""
+    from urllib.parse import urlsplit
+
+    srv_cfg = getattr(config, "server", None)
+    raw_host = getattr(srv_cfg, "host", None)
+    raw_port = getattr(srv_cfg, "port", None)
+    if (
+        isinstance(raw_host, str)
+        and raw_host.strip()
+        and type(raw_port) is int
+        and 1 <= raw_port <= 65535
+    ):
+        literal_host = _LOOPBACK_SERVER_HOSTS.get(raw_host.strip().lower())
+        if literal_host is not None:
+            return "http", literal_host, raw_port
+        return None
+    env_url = os.environ.get("SONDER_RUNTIME_URL", "").strip()
+    if not env_url:
+        return None
+    try:
+        parts = urlsplit(env_url)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme not in ("http", "https")
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or parts.path not in ("", "/")
+        or parts.hostname is None
+        or port is None
+        or not 1 <= port <= 65535
+    ):
+        return None
+    literal_host = _LOOPBACK_URL_HOSTS.get(parts.hostname.lower())
+    if literal_host is None:
+        return None
+    return parts.scheme, literal_host, port
+
+
+def _resolve_gateway_coalescing_snapshot(
+    config=None,
+) -> tuple[str, dict[str, object] | None]:
+    """Return ``(state, snapshot)`` from in-process gateway or literal loopback diagnostics."""
+    import http.client
+
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+        get_process_gateway_coalescing,
+    )
+
+    has_gateway, snap = get_process_gateway_coalescing()
+    if has_gateway:
+        if snap is None:
+            return "not_observed", None
+        return "ready", snap
+
+    target = _resolve_loopback_target(config)
+    if target is None:
+        return "unavailable", None
+    scheme, literal_host, port = target
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = (
+            http.client.HTTPSConnection(literal_host, port, timeout=0.35)
+            if scheme == "https"
+            else http.client.HTTPConnection(literal_host, port, timeout=0.35)
+        )
+        conn.request(
+            "GET",
+            "/v1/sonder/ecosystem",
+            headers={"Accept": "application/json"},
+        )
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return "unavailable", None
+        raw = resp.read(262_144)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        return "unavailable", None
+    finally:
+        if conn is not None:
+            conn.close()
+    if not isinstance(payload, dict):
+        return "unavailable", None
+    providers = payload.get("providers")
+    status_map = providers.get("status") if isinstance(providers, dict) else None
+    si_entry = status_map.get("sonder_inference") if isinstance(status_map, dict) else None
+    if not isinstance(si_entry, dict):
+        return "unavailable", None
+    diag = si_entry.get("batch_coalescing")
+    if diag is None:
+        return "not_observed", None
+    if isinstance(diag, dict):
+        return "ready", diag
+    return "unavailable", None
+
+
+def _resolve_ollama_pool_operator_status(
+    config, *, refresh_inventory: bool = False, timeout: float = 3.0,
+) -> dict | None:
+    """Return ``OllamaWorkerPool.operator_status_lines()`` without blocking offline."""
+    if config is None:
+        return None
+    try:
+        from sonder_runtime.adapters.inference import ollama_pool
+        import sonder_doctor
+
+        pool = ollama_pool.configured_pool()
+        if pool is None and refresh_inventory:
+            primary = getattr(getattr(config, "inference", None), "url", "")
+            if primary:
+                pool = ollama_pool.from_environment(primary)
+        if pool is None:
+            return None
+        return sonder_doctor.ollama_pool_operator_summary(
+            pool, config=config, refresh_inventory=refresh_inventory, timeout=timeout,
+        )
+    except Exception as exc:
+        return {
+            "lines": (),
+            "refresh_results": None,
+            "refresh_error": type(exc).__name__,
+        }
+
+
+def cmd_providers(args) -> int:
+    """Emit sanitized provider batch coalescing status and optional Ollama pool summary."""
+    from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
+    from sonder_runtime.bootstrap.operator_ux import (
+        config_scrubber,
+        format_operator_view,
+        gateway_coalescing_view,
+        operator_view_envelope,
+    )
+
+    try:
+        config = _load_config(args)
+    except sonder_config.ConfigError:
+        config = None
+    scrub = config_scrubber(config)
+    state, snap = _resolve_gateway_coalescing_snapshot(config)
+    view = gateway_coalescing_view(snap, unavailable=(state == "unavailable"))
+    refresh_inventory = bool(getattr(args, "refresh_inventory", False))
+    pool_summary = _resolve_ollama_pool_operator_status(
+        config, refresh_inventory=refresh_inventory,
+    )
+    if bool(getattr(args, "json", False)):
+        envelope = operator_view_envelope(view, scrub)
+        if pool_summary is not None:
+            envelope["ollama_pool"] = {
+                "lines": [scrub(line) for line in pool_summary.get("lines", ())],
+                "refresh_results": scrub_refresh_results(
+                    pool_summary.get("refresh_results"), config=config, redact=scrub,
+                ),
+                "refresh_error": scrub(str(pool_summary.get("refresh_error") or "")),
+            }
+        print(json.dumps(envelope, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+    else:
+        print(format_operator_view(view, scrub, as_json=False))
+        if pool_summary is not None:
+            refreshed = scrub_refresh_results(
+                pool_summary.get("refresh_results"), config=config, redact=scrub,
+            )
+            if refreshed is not None:
+                print(
+                    "Ollama pool inventory refresh: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(refreshed.items()))
+                )
+            for line in pool_summary.get("lines", ()):
+                print(scrub(line))
+            if pool_summary.get("refresh_error"):
+                print("Ollama pool inventory refresh error: %s" % scrub(str(pool_summary["refresh_error"])))
+    return 0
+
+
+def cmd_gateway(args) -> int:
+    """Emit sanitized gateway batch coalescing diagnostics (exit 1 if unavailable)."""
+    from sonder_runtime.bootstrap.operator_ux import (
+        config_scrubber,
+        format_operator_view,
+        gateway_coalescing_view,
+    )
+
+    try:
+        config = _load_config(args)
+    except sonder_config.ConfigError:
+        config = None
+    scrub = config_scrubber(config)
+    state, snap = _resolve_gateway_coalescing_snapshot(config)
+    view = gateway_coalescing_view(snap, unavailable=(state == "unavailable"))
+    print(format_operator_view(view, scrub, as_json=bool(getattr(args, "json", False))))
+    return 1 if view.state == "unavailable" else 0
+
+
 def cmd_doctor(args) -> int:
     """Run the consolidated read-only health report."""
     import sonder_doctor
     from sonder_runtime.bootstrap.doctor_formatting import (
         STATUS_FAIL,
+        collect_fix_hints,
+        redact_report,
+        render_fix_hints,
         render_report,
     )
+    from sonder_runtime.bootstrap.operator_ux import (
+        OperatorError,
+        apply_local_job_repair,
+        config_scrubber,
+        format_operator_error,
+        format_operator_view,
+        read_quiescent_recovery_observations,
+        recovery_view,
+        repair_execution_view,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    want_recovery = bool(getattr(args, "recovery", False))
+    apply_repair_id = getattr(args, "apply_repair", None)
+    if want_recovery and apply_repair_id is not None:
+        print(
+            format_operator_error(
+                "invalid_arguments",
+                "--recovery and --apply-repair are mutually exclusive",
+                config_scrubber(None),
+                as_json=as_json,
+            ),
+            file=sys.stderr if not as_json else sys.stdout,
+        )
+        return 2
 
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and re-run `python -m sonder_runtime doctor`",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
+            print(
+                "hint: fix the configuration error(s) above in sonder.toml or "
+                "--set overrides, then re-run `python -m sonder_runtime doctor`.",
+                file=sys.stderr,
+            )
         return 2
+    if want_recovery or apply_repair_id is not None:
+        home = _operator_home(config)
+        scrub = config_scrubber(config, extra_paths=(str(home),))
+        try:
+            if want_recovery:
+                decisions, truncated = read_quiescent_recovery_observations(home)
+                view = recovery_view(decisions, truncated=truncated)
+            else:
+                receipt = apply_local_job_repair(home, str(apply_repair_id))
+                view = repair_execution_view(receipt)
+        except OperatorError as exc:
+            fixed_msg = {
+                "invalid_arguments": "invalid repair arguments",
+                "repair_conflict": "repair decision conflict",
+                "recovery_required": "repair requires manual reconciliation",
+                "operation_failed": "repair operation failed",
+            }.get(exc.code, "repair operation failed")
+            print(
+                format_operator_error(exc.code, fixed_msg, scrub, as_json=as_json),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2 if exc.code == "invalid_arguments" else 1
+        print(format_operator_view(view, scrub, as_json=as_json))
+        return 0
     _configure_typed_inference_endpoint(config, bind_ca_bundle=False)
     checks = sonder_doctor.default_checks()
     replacements = dict(sonder_doctor.storage_checks(
@@ -449,6 +865,15 @@ def cmd_doctor(args) -> int:
     replacements["schema_epoch"] = sonder_doctor.schema_epoch_check(config)
     replacements.update(sonder_doctor.memory_checks(config))
     replacements["backup"] = sonder_doctor.backup_check(config)
+    replacements["durable_repair"] = sonder_doctor.durable_repair_check(config)
+    show_fix_hints = bool(getattr(args, "fix_hints", False))
+    doctor_redactor = _config_redactor(config).redact
+    replacements["cplm_sidecar"] = sonder_doctor.cplm_sidecar_check(
+        config=config, redactor=doctor_redactor,
+    )
+    replacements["external_mcp"] = sonder_doctor.external_mcp_check(
+        config=config, opt_in=bool(getattr(args, "inspect_external_mcp", False)),
+    )
     checks = [
         (
             name,
@@ -472,14 +897,151 @@ def cmd_doctor(args) -> int:
             (name, check) for name, check in checks if name not in skipped_names
         ]
     report = sonder_doctor.run_doctor(checks)
+    checks_map = report.get("checks")
+    if isinstance(checks_map, dict) and "durable_repair" in checks_map:
+        report = {**report, "durable_repair": checks_map["durable_repair"]}
+    redact_fn = None
+    if show_fix_hints:
+        redact_fn = doctor_redactor
+        report = redact_report(report, redact=redact_fn)
+    refresh_inventory = bool(getattr(args, "refresh_inventory", False))
+    pool_summary = (
+        _resolve_ollama_pool_operator_status(config, refresh_inventory=refresh_inventory)
+        if not args.skip_ollama
+        else None
+    )
+    show_acceleration = bool(getattr(args, "acceleration", False))
+    accel_report: dict[str, object] | None = None
+    if show_acceleration:
+        from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+
+        accel_report = sonder_doctor.acceleration_status_summary(
+            pool=_ollama_pool.configured_pool(),
+        )
+    show_prediction = bool(getattr(args, "prediction", False))
+    pred_report: dict[str, object] | None = None
+    pred_doctor: dict[str, object] | None = None
+    if show_prediction:
+        pred_doctor = sonder_doctor.reprompt_prediction_doctor_summary(
+            owner=sys.modules.get("runtime.server"),
+        )
+        raw_pred_report = pred_doctor.get("prediction_reprompt_status")
+        pred_report = raw_pred_report if isinstance(raw_pred_report, dict) else None
+    cpu_playground_url = getattr(args, "cpu_playground_url", None)
+    cpu_playground_report: dict[str, object] | None = None
+    if cpu_playground_url is not None:
+        from sonder_runtime.bootstrap.doctor_checks import probe_cpu_playground_readiness
+
+        cpu_playground_report = probe_cpu_playground_readiness(base_url=cpu_playground_url)
+    si_cap_probe_report: dict[str, object] | None = None
+    if bool(getattr(args, "probe_si_capabilities", False)):
+        from sonder_runtime.bootstrap.doctor_checks import probe_si_capabilities_doctor_summary
+
+        si_cap_probe_report = probe_si_capabilities_doctor_summary()
     if args.json:
+        from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         if not (args.skip_inference or args.skip_ollama):
             node_report = sonder_doctor.inference_node_payload()
             if node_report is not None:
                 report = {**report, "inference_node": node_report}
+        if pool_summary is not None:
+            report = {
+                **report,
+                "ollama_pool": {
+                    "lines": [doctor_redactor(line) for line in pool_summary.get("lines", ())],
+                    "refresh_results": scrub_refresh_results(
+                        pool_summary.get("refresh_results"), config=config, redact=doctor_redactor,
+                    ),
+                    "refresh_error": doctor_redactor(str(pool_summary.get("refresh_error") or "")),
+                },
+            }
+        if accel_report is not None:
+            report = {**report, "acceleration": accel_report}
+        if pred_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import scrub_doctor_payload
+
+            report = {
+                **report,
+                "prediction_reprompt": scrub_doctor_payload(pred_report),
+                "reprompt_prediction_diagnostics": scrub_doctor_payload(pred_doctor),
+                "build_grant_coverage": sonder_doctor.build_grant_coverage_summary(None, "", "", None),
+            }
+        if cpu_playground_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import scrub_doctor_payload
+
+            report = {**report, "cpu_playground": scrub_doctor_payload(cpu_playground_report)}
+        if si_cap_probe_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import scrub_doctor_payload
+
+            report = {**report, "si_capability_probes": scrub_doctor_payload(si_cap_probe_report)}
+        if show_fix_hints:
+            report = {
+                **report,
+                "fix_hints": collect_fix_hints(report, redact=redact_fn),
+            }
         _emit(report, as_json=True)
     else:
-        print(render_report(report))
+        from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
+        print(
+            render_report(report, redact=redact_fn)
+            if show_fix_hints
+            else render_report(report)
+        )
+        if pool_summary is not None:
+            refreshed = scrub_refresh_results(
+                pool_summary.get("refresh_results"), config=config, redact=doctor_redactor,
+            )
+            if refreshed is not None:
+                print(
+                    "Ollama pool inventory refresh: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(refreshed.items()))
+                )
+            for line in pool_summary.get("lines", ()):
+                print(doctor_redactor(line))
+            if pool_summary.get("refresh_error"):
+                print("Ollama pool inventory refresh error: %s" % doctor_redactor(str(pool_summary["refresh_error"])))
+        if accel_report is not None:
+            from sonder_runtime.application.observability.acceleration_status import (
+                format_acceleration_status,
+            )
+
+            print()
+            print(format_acceleration_status(accel_report, as_json=False))
+        if pred_doctor is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import (
+                format_reprompt_prediction_doctor_summary,
+            )
+
+            print()
+            print(format_reprompt_prediction_doctor_summary(pred_doctor, as_json=False))
+        if cpu_playground_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import (
+                format_cpu_playground_readiness,
+            )
+
+            print()
+            print(format_cpu_playground_readiness(cpu_playground_report, as_json=False))
+        if si_cap_probe_report is not None:
+            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                scrub_doctor_text,
+            )
+
+            print()
+            print(
+                scrub_doctor_text(
+                    "SI Capability Probes: status=%s reason=%s count=%s"
+                    % (
+                        si_cap_probe_report.get("status", "unknown"),
+                        si_cap_probe_report.get("reason", ""),
+                        len(si_cap_probe_report.get("results", {}))
+                        if isinstance(si_cap_probe_report.get("results"), dict)
+                        else 0,
+                    )
+                )
+            )
+        if show_fix_hints:
+            print()
+            print(render_fix_hints(report, redact=redact_fn))
     if args.alert:
         from sonder_runtime.bootstrap.health_alerts import run_health_alerts
 
@@ -506,9 +1068,18 @@ def _warn_config_errors_reported(args) -> None:
 
 def cmd_status(args) -> int:
     import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+    from sonder_runtime.bootstrap.operator_ux import (
+        DEFAULT_HISTORY_LIMIT,
+        OperatorError,
+        config_scrubber,
+        history_view,
+        operator_view_envelope,
+        read_quiescent_backup_history,
+    )
 
     build = sonder_version.build_info()
     payload: dict = {"build": build.as_dict()}
+    config = None
     try:
         config = _load_config(args)
         payload["profile"] = config.profile
@@ -536,6 +1107,84 @@ def cmd_status(args) -> int:
         }
     except Exception as exc:
         payload["schemas_error"] = str(exc)
+    status_home = _operator_home(config)
+    scrub = config_scrubber(config, extra_paths=(str(status_home),))
+    try:
+        history_runs = read_quiescent_backup_history(
+            status_home / "operations.db",
+            DEFAULT_HISTORY_LIMIT,
+        )
+        payload["backup_history"] = operator_view_envelope(history_view(history_runs), scrub)
+    except OperatorError:
+        payload["backup_history"] = operator_view_envelope(
+            history_view((), unavailable=True),
+            scrub,
+        )
+    if getattr(args, "next", False):
+        from sonder_runtime.application.lifecycle_hooks.reprompt_service import (
+            RePromptWakeupService,
+        )
+        from sonder_runtime.application.lifecycle_hooks.task_reprompt_hooks import (
+            ActionableNextView,
+            format_actionable_next_panel,
+        )
+
+        # Strictly read-only: never opens a second journal writer, peeks, acks, or advances epochs.
+        published = RePromptWakeupService.read_published_actionable_next(
+            status_home / "reprompt_journal.json"
+        )
+        if published is not None:
+            payload["actionable_next"] = {
+                "available": True,
+                "reason": str(published.get("reason") or "published_journal"),
+                "view": published["view"],
+                "panel": scrub(str(published["panel"])),
+            }
+        else:
+            empty_view = ActionableNextView(
+                active_ids=(),
+                ready_ids=(),
+                blocked_summary=(),
+                blocked_count=0,
+                dispatch_wave=(),
+                p6_commands=(),
+                watch_ids=(),
+                watch_count=0,
+                epochs=(0, 0, 0),
+            )
+            payload["actionable_next"] = {
+                "available": False,
+                "reason": "no_published_snapshot",
+                "view": empty_view.to_redacted_dict(),
+                "panel": scrub(format_actionable_next_panel(empty_view)),
+            }
+    if getattr(args, "acceleration", False):
+        from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+        from sonder_runtime.application.observability.acceleration_status import (
+            format_acceleration_status,
+        )
+        from sonder_runtime.bootstrap.acceleration_status import collect_acceleration_status
+
+        accel_report = collect_acceleration_status(pool=_ollama_pool.configured_pool())
+        if args.json:
+            payload["acceleration"] = accel_report
+        else:
+            print(format_acceleration_status(accel_report, as_json=False))
+            return 0
+    if getattr(args, "prediction", False):
+        from sonder_runtime.application.observability.prediction_reprompt_status import (
+            format_prediction_reprompt_status,
+        )
+        from sonder_runtime.bootstrap.prediction_reprompt_status import (
+            collect_prediction_reprompt_status,
+        )
+
+        pred_report = collect_prediction_reprompt_status()
+        if args.json:
+            payload["prediction_reprompt"] = pred_report
+        else:
+            print(format_prediction_reprompt_status(pred_report, as_json=False))
+            return 0
     _emit(payload, as_json=args.json)
     return 0
 
@@ -575,7 +1224,25 @@ def cmd_config(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _emit(config.as_redacted_dict(), as_json=args.json)
     return 0
@@ -594,15 +1261,113 @@ def _read_epoch2_receipt(home) -> dict:
 
 def cmd_migrate(args) -> int:
     import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+    from sonder_runtime.bootstrap.operator_ux import (
+        OperatorError,
+        config_scrubber,
+        format_operator_error,
+        format_operator_view,
+        rehearsal_view,
+        validate_rehearsal_source,
+    )
 
-    if getattr(args, "adopt_epoch2", False) and args.store:
+    as_json = bool(getattr(args, "json", False))
+    want_rehearse = bool(getattr(args, "rehearse", False))
+    want_adopt = bool(getattr(args, "adopt_epoch2", False))
+    if want_rehearse and want_adopt:
+        print(
+            format_operator_error(
+                "invalid_arguments",
+                "--rehearse cannot be combined with --adopt-epoch2",
+                config_scrubber(None),
+                as_json=as_json,
+            ),
+            file=sys.stdout if as_json else sys.stderr,
+        )
+        return 2
+    if want_rehearse and args.store:
+        print(
+            format_operator_error(
+                "invalid_arguments",
+                "--store cannot be combined with --rehearse",
+                config_scrubber(None),
+                as_json=as_json,
+            ),
+            file=sys.stdout if as_json else sys.stderr,
+        )
+        return 2
+    if want_rehearse:
+        config = None
+        explicit_home = getattr(args, "home", None)
+        if getattr(args, "config", None) or explicit_home is None:
+            try:
+                config = _load_config(args)
+            except sonder_config.ConfigError:
+                if explicit_home is None:
+                    raise
+                config = None
+        source_home = _operator_home(config) if explicit_home is None else Path(explicit_home)
+        scrub = config_scrubber(config, extra_paths=(str(source_home),))
+        from sonder_runtime.adapters.persistence.migration_rehearsal import (
+            RehearsalError,
+            rehearse_bridge_migration,
+        )
+        import sqlite3
+
+        try:
+            validated_source = validate_rehearsal_source(source_home)
+            report = rehearse_bridge_migration(validated_source)
+        except OperatorError as exc:
+            print(
+                format_operator_error(
+                    exc.code,
+                    "rehearsal snapshot unavailable",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2 if exc.code == "invalid_arguments" else 1
+        except (RehearsalError, OSError, sqlite3.Error):
+            print(
+                format_operator_error(
+                    "rehearsal_unavailable",
+                    "migration rehearsal failed",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 1
+        view = rehearsal_view(report)
+        print(format_operator_view(view, scrub, as_json=as_json))
+        return 0 if view.state == "verified" else 1
+
+    if want_adopt and args.store:
         # --store used to be accepted and silently ignored here, so an
         # operator scoping the command to one store still adopted every one.
-        print(
-            "--store cannot be combined with --adopt-epoch2: epoch adoption "
-            "always covers every domain database",
-            file=sys.stderr,
-        )
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_arguments",
+                            "message": "--store cannot be combined with --adopt-epoch2",
+                            "hint": "omit --store when running with --adopt-epoch2",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "--store cannot be combined with --adopt-epoch2: epoch adoption "
+                "always covers every domain database",
+                file=sys.stderr,
+            )
         return 2
     try:
         config = _load_config(args)
@@ -788,6 +1553,65 @@ def cmd_backup(args) -> int:
 
 def _cmd_backup(args) -> int:
     from .bootstrap.app import default_app
+    from .bootstrap.operator_ux import (
+        DEFAULT_HISTORY_LIMIT,
+        MAX_HISTORY,
+        OperatorError,
+        config_scrubber,
+        format_operator_error,
+        format_operator_view,
+        history_view,
+        read_quiescent_backup_history,
+    )
+
+    if args.backup_command == "list" and getattr(args, "history", False):
+        as_json = bool(getattr(args, "json", False))
+        scrub = config_scrubber(None)
+        if getattr(args, "target", None):
+            print(
+                format_operator_error(
+                    "invalid_arguments",
+                    "--target cannot be combined with --history",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2
+        raw_limit = getattr(args, "limit", None)
+        limit = DEFAULT_HISTORY_LIMIT if raw_limit is None else raw_limit
+        if type(limit) is not int or not 1 <= limit <= MAX_HISTORY:
+            print(
+                format_operator_error(
+                    "invalid_arguments",
+                    f"--limit must be an integer between 1 and {MAX_HISTORY}",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2
+        config = _load_config(args)
+        ops_home = _operator_home(config)
+        scrub = config_scrubber(config, extra_paths=(str(ops_home),))
+        try:
+            runs = read_quiescent_backup_history(
+                ops_home / "operations.db",
+                limit,
+            )
+        except OperatorError as exc:
+            print(
+                format_operator_error(
+                    exc.code,
+                    "backup history unavailable",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2 if exc.code == "invalid_arguments" else 1
+        print(format_operator_view(history_view(runs), scrub, as_json=as_json))
+        return 0
 
     config = None
     if args.backup_command != "verify":
@@ -1037,7 +1861,25 @@ def cmd_smoke(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     failures = []
     report = _run_preflight(config, check_ollama=not args.skip_ollama)
@@ -1316,7 +2158,25 @@ def cmd_serve(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     # Export worker config to env early so the pool sees it even if
     # server.py is imported before configure_typed_workers runs.
@@ -1575,6 +2435,18 @@ def cmd_repl(args) -> int:
 
 
 def cmd_mcp(args) -> int:
+    if getattr(args, "inspect_external", False):
+        try:
+            config = _load_config(args)
+        except sonder_config.ConfigError:
+            config = None
+        from sonder_runtime.adapters.external_mcp import inspect_external_mcp_manifests
+
+        mcp_cfg = getattr(config, "external_mcp", None) if config is not None else None
+        raw_servers = getattr(mcp_cfg, "servers", None) if mcp_cfg is not None else None
+        report = inspect_external_mcp_manifests(raw_servers, opt_in=True)
+        print(json.dumps(report, ensure_ascii=True, allow_nan=False, indent=2, sort_keys=True))
+        return 0
     if getattr(args, "progressive_tools", False) and not getattr(args, "native", False):
         print("--progressive-tools requires --native", file=sys.stderr)
         return 2
@@ -1702,7 +2574,25 @@ def cmd_drain(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     url = f"http://127.0.0.1:{config.server.port}/v1/admin/drain"
     request = urllib.request.Request(url, method="POST", data=b"")
@@ -1713,11 +2603,15 @@ def cmd_drain(args) -> int:
         with urllib.request.urlopen(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        print(f"drain request rejected: HTTP {exc.code}", file=sys.stderr)
+        hint = " (check SONDER_API_KEY / --secrets)" if exc.code in (401, 403) else ""
+        print(f"drain request rejected: HTTP {exc.code}{hint}", file=sys.stderr)
         return 1
     except (urllib.error.URLError, OSError) as exc:
-        print(f"cannot reach the runtime on port {config.server.port}: {exc}",
-              file=sys.stderr)
+        print(
+            f"cannot reach the runtime on port {config.server.port}: {exc}"
+            " (check: python -m sonder_runtime status)",
+            file=sys.stderr,
+        )
         return 1
     _emit(payload, as_json=args.json)
     return 0
@@ -1730,7 +2624,7 @@ def cmd_update(args) -> int:
     manager = sonder_update_engine.UpdateManager()
     try:
         if args.update_command == "status":
-            _emit(manager.status(), as_json=True)
+            _emit(manager.status(), as_json=args.json)
             return 0
         if args.update_command == "build":
             result = sonder_updates.build_bundle(
@@ -1805,7 +2699,25 @@ def cmd_rotate_key(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _configure_typed_home(config)
     try:
@@ -1851,6 +2763,84 @@ def cmd_eval_history(args) -> int:
                 suite_digest=args.suite_digest,
                 tolerance=args.tolerance,
             )
+        elif args.eval_history_command == "replay-retained":
+            from sonder_runtime.bootstrap.app import default_app
+
+            injected_factory = getattr(args, "_evaluator_factory", None)
+            if callable(injected_factory):
+                evaluator_factory = injected_factory
+            else:
+                cand_arg = getattr(args, "candidate_outputs", None)
+                if not isinstance(cand_arg, str) or not cand_arg.strip():
+                    raise eval_history.HistoryError(
+                        "replay-retained requires --candidate-outputs <json_path> (never executes a model)"
+                    )
+                allowed_root_arg = getattr(args, "allowed_root", None)
+                if isinstance(allowed_root_arg, str) and allowed_root_arg.strip():
+                    root_real = os.path.realpath(allowed_root_arg.strip())
+                else:
+                    root_real = os.path.realpath(os.getcwd())
+                root_pfx = root_real.rstrip(os.sep) + os.sep
+                cand_real = os.path.normpath(os.path.realpath(os.path.join(root_real, cand_arg.strip())))
+                if not cand_real.startswith(root_pfx) or not os.path.normcase(cand_real).startswith(
+                    os.path.normcase(root_pfx)
+                ):
+                    raise eval_history.HistoryError("candidate_outputs path escapes allowed_root")
+                st = os.lstat(cand_real)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                    raise eval_history.HistoryError(
+                        "candidate_outputs must be a regular JSON file <= 1 MiB"
+                    )
+                fd = os.open(
+                    cand_real,
+                    os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                )
+                try:
+                    fst = os.fstat(fd)
+                    if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) or fst.st_size > 1024 * 1024:
+                        raise eval_history.HistoryError("candidate_outputs changed during open")
+                    chunks: list[bytes] = []
+                    rem = int(fst.st_size) + 1
+                    while rem > 0:
+                        blk = os.read(fd, min(65536, rem))
+                        if not blk:
+                            break
+                        chunks.append(blk)
+                        rem -= len(blk)
+                    raw_cand = b"".join(chunks)
+                finally:
+                    os.close(fd)
+                if len(raw_cand) > 1024 * 1024:
+                    raise eval_history.HistoryError("candidate_outputs exceeds 1 MiB limit")
+                parsed_outputs = json.loads(raw_cand.decode("utf-8"))
+                if not isinstance(parsed_outputs, list):
+                    raise eval_history.HistoryError("candidate_outputs JSON must be a list of step outputs")
+                frozen_outputs = tuple(parsed_outputs)
+
+                def _make_static_evaluator():
+                    it = iter(frozen_outputs)
+
+                    def _step(_inp):
+                        try:
+                            return next(it)
+                        except StopIteration as stop_exc:
+                            raise eval_history.HistoryError(
+                                "candidate_outputs has fewer entries than retained trajectory steps"
+                            ) from stop_exc
+
+                    return _step
+
+                evaluator_factory = _make_static_evaluator
+
+            eval_svc_getter = default_app().evaluation_service
+            eval_svc = eval_svc_getter() if callable(eval_svc_getter) else None
+            if eval_svc is None:
+                raise eval_history.HistoryError("evaluation service unavailable")
+            payload = eval_svc.replay_retained_failure(
+                args.digest,
+                evaluator_factory,
+                evaluator_version=args.evaluator_version,
+            )
         else:
             payload = eval_history.record_result(
                 args.history,
@@ -1864,7 +2854,7 @@ def cmd_eval_history(args) -> int:
                 recorded_at=args.recorded_at,
                 source=args.source,
             )
-    except (eval_history.HistoryError, OSError, TimeoutError) as exc:
+    except (eval_history.HistoryError, ValueError, KeyError, OSError, TimeoutError) as exc:
         print("evaluation history error: %s" % exc, file=sys.stderr)
         return 2
     _emit(payload, as_json=args.json)
@@ -1893,6 +2883,200 @@ def cmd_artifact_mobility(args) -> int:
     except Exception as error:
         _emit(mobility_error_projection(error), as_json=args.json)
         return 2
+
+
+_MAX_RETRIEVAL_EVAL_BYTES = 8 * 1024 * 1024
+
+
+def _retrieval_eval_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON key in retrieval evaluation input")
+    return out
+
+
+def _retrieval_eval_reject_nonfinite(constant: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {constant}")
+
+
+def _retrieval_eval_str_set(raw: object, field_name: str) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+        raise ValueError(f"{field_name} must be a list of non-empty strings")
+    return frozenset(raw)
+
+
+def _load_retrieval_eval_cases(json_path: str) -> dict[str, object]:
+    import math
+    import stat
+    from pathlib import Path
+
+    from sonder_runtime.application.memory.retrieval_evaluation import (
+        MAX_EVALUATION_CASES,
+        MAX_RESULTS_PER_CASE,
+        RetrievalLabel,
+        RetrievedMemory,
+    )
+
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    raw_path = Path(json_path)
+    for candidate in (raw_path, *raw_path.parents):
+        try:
+            cst = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"cannot inspect retrieval evaluation path ({type(exc).__name__})") from exc
+        if stat.S_ISLNK(cst.st_mode) or bool(getattr(cst, "st_file_attributes", 0) & reparse_attr):
+            raise ValueError("retrieval evaluation path must not contain symlinks or reparse points")
+    try:
+        lst = os.lstat(raw_path)
+    except OSError as exc:
+        raise ValueError(f"cannot open retrieval evaluation file ({type(exc).__name__})") from exc
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError("retrieval evaluation path must be a regular file")
+    if not (0 <= lst.st_size <= _MAX_RETRIEVAL_EVAL_BYTES):
+        raise ValueError("retrieval evaluation file exceeds 8 MiB limit")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(raw_path), flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open retrieval evaluation file ({type(exc).__name__})") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError("retrieval evaluation path must be a regular file")
+        if not (0 <= fst.st_size <= _MAX_RETRIEVAL_EVAL_BYTES):
+            raise ValueError("retrieval evaluation file exceeds 8 MiB limit")
+        if lst.st_ino != 0 and (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValueError("retrieval evaluation file changed while opening")
+        chunks: list[bytes] = []
+        remaining = _MAX_RETRIEVAL_EVAL_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+        if len(raw_bytes) > _MAX_RETRIEVAL_EVAL_BYTES:
+            raise ValueError("retrieval evaluation file exceeds 8 MiB limit")
+    finally:
+        os.close(fd)
+    data = json.loads(
+        raw_bytes.decode("utf-8"),
+        object_pairs_hook=_retrieval_eval_unique_pairs,
+        parse_constant=_retrieval_eval_reject_nonfinite,
+    )
+    raw_items: list[tuple[str, object]]
+    if isinstance(data, dict) and "cases" in data:
+        inner = data["cases"]
+        if isinstance(inner, dict):
+            raw_items = [(str(k), v) for k, v in inner.items()]
+        elif isinstance(inner, list):
+            raw_items = [("", v) for v in inner]
+        else:
+            raise ValueError("cases must be an object or array")
+    elif isinstance(data, dict):
+        raw_items = [(str(k), v) for k, v in data.items()]
+    elif isinstance(data, list):
+        raw_items = [("", v) for v in data]
+    else:
+        raise ValueError("retrieval evaluation JSON must be an object or array")
+    if len(raw_items) > MAX_EVALUATION_CASES:
+        raise ValueError("too many retrieval evaluation cases")
+
+    cases: dict[str, object] = {}
+    for key_hint, entry in raw_items:
+        if not isinstance(entry, dict):
+            raise ValueError("each retrieval evaluation case must be an object")
+        qid_raw = entry.get("query_id", key_hint)
+        if not isinstance(qid_raw, str) or not qid_raw.strip():
+            raise ValueError("query_id must be a non-empty string")
+        qid = qid_raw.strip()
+        if qid in cases:
+            raise ValueError(f"duplicate query_id: {qid}")
+        raw_ret = entry.get("retrieved", [])
+        if not isinstance(raw_ret, list) or len(raw_ret) > MAX_RESULTS_PER_CASE:
+            raise ValueError("retrieved must be a bounded list")
+        retrieved_items: list[RetrievedMemory] = []
+        for item in raw_ret:
+            if isinstance(item, str):
+                if not item:
+                    raise ValueError("retrieved memory_id must be non-empty")
+                retrieved_items.append(RetrievedMemory(memory_id=item))
+                continue
+            if not isinstance(item, dict):
+                raise ValueError("each retrieved entry must be an object or string")
+            mem_id = item.get("memory_id")
+            if not isinstance(mem_id, str) or not mem_id:
+                raise ValueError("retrieved memory_id must be a non-empty string")
+            is_contra = item.get("is_contradictory", False)
+            is_stale = item.get("is_stale", False)
+            ctx_tok = item.get("context_tokens", 0)
+            if type(is_contra) is not bool or type(is_stale) is not bool:
+                raise ValueError("is_contradictory and is_stale must be booleans")
+            if type(ctx_tok) is not int or ctx_tok < 0:
+                raise ValueError("context_tokens must be a non-negative integer")
+            retrieved_items.append(
+                RetrievedMemory(
+                    memory_id=mem_id,
+                    is_contradictory=is_contra,
+                    is_stale=is_stale,
+                    context_tokens=ctx_tok,
+                )
+            )
+        lat_raw = entry.get("latency_ms", 0.0)
+        if isinstance(lat_raw, bool) or not isinstance(lat_raw, (int, float)):
+            raise ValueError("latency_ms must be a finite non-negative number")
+        lat_val = float(lat_raw)
+        if not math.isfinite(lat_val) or lat_val < 0.0:
+            raise ValueError("latency_ms must be a finite non-negative number")
+        cases[qid] = RetrievalLabel(
+            query_id=qid,
+            relevant_ids=_retrieval_eval_str_set(entry.get("relevant_ids"), "relevant_ids"),
+            contradictory_ids=_retrieval_eval_str_set(entry.get("contradictory_ids"), "contradictory_ids"),
+            stale_ids=_retrieval_eval_str_set(entry.get("stale_ids"), "stale_ids"),
+            retrieved=tuple(retrieved_items),
+            latency_ms=lat_val,
+        )
+    return cases
+
+
+def cmd_retrieval_eval(args) -> int:
+    """Offline read-only labeled retrieval evaluation (never writes eval-history)."""
+    from sonder_runtime.application.memory.retrieval_evaluation import (
+        MAX_RESULTS_PER_CASE,
+        evaluate_labeled_mapping,
+    )
+
+    k = getattr(args, "k", None)
+    if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_RESULTS_PER_CASE):
+        print(f"error: --k must be between 1 and {MAX_RESULTS_PER_CASE}", file=sys.stderr)
+        return 2
+    try:
+        cases = _load_retrieval_eval_cases(args.json_path)
+        metrics = evaluate_labeled_mapping(cases, k=k)  # type: ignore[arg-type]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    payload = metrics.as_dict()
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"retrieval-eval: cases={payload['cases']} evaluated={payload['evaluated_results']} "
+            f"precision={payload['relevant_precision']:.4f} recall={payload['relevant_recall']:.4f} "
+            f"contradiction={payload['contradiction_rate']:.4f} stale_recall={payload['stale_recall']:.4f} "
+            f"p95_ms={payload['latency_p95_ms']:.2f}"
+        )
+    return 0
 
 
 class _MobilityArgumentParser(argparse.ArgumentParser):
@@ -2049,19 +3233,89 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not probe the Sonder Inference endpoint",
     )
     p.add_argument(
+        "--refresh-inventory", action="store_true",
+        help="opt in to refreshing Ollama worker pool model inventory over admitted HTTP",
+    )
+    p.add_argument(
+        "--inspect-external-mcp", action="store_true",
+        help="opt in to inspecting approved external MCP servers via safe_manifest() only",
+    )
+    p.add_argument(
         "--storage-probe", action="store_true",
         help="explicitly run an 8 MiB/5 second state-storage throughput probe",
+    )
+    p.add_argument(
+        "--fix-hints", action="store_true",
+        help="print a prioritized read-only summary table of actionable fix "
+             "hints grouped by severity (adds fix_hints under --json); never mutates state",
+    )
+    p.add_argument(
+        "--acceleration", action="store_true",
+        help="include read-only, content-free prewarm/CCD/iGPU/prepacker/SI/NPU acceleration status",
+    )
+    p.add_argument(
+        "--prediction", action="store_true",
+        help="include read-only, content-free prediction/KV-hook/RePrompt/W2 bundle status",
+    )
+    p.add_argument(
+        "--cpu-playground-url", metavar="URL", default=None,
+        help="opt in to probing an explicit loopback-only http:// URL for zero-GPU CPU playground readiness",
+    )
+    p.add_argument(
+        "--probe-si-capabilities", action="store_true",
+        help="opt in to active Sonder Inference capability probing (never runs by default)",
     )
     p.add_argument(
         "--alert", action="store_true",
         help="notify on failed checks and watched scheduled jobs that missed "
              "their window ([health_alerts]); writes the rate-limit state file",
     )
+    repair_group = p.add_mutually_exclusive_group()
+    repair_group.add_argument(
+        "--recovery", action="store_true",
+        help="show a read-only preview of durable records awaiting recovery",
+    )
+    repair_group.add_argument(
+        "--apply-repair", metavar="REPAIR_ID", default=None,
+        help="apply one allowlisted owner-bound local durable repair",
+    )
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("status", help="local build/config/schema status")
     common(p)
+    p.add_argument(
+        "--next",
+        action="store_true",
+        help="include read-only redacted actionable-next summary (never mutates epochs or mailbox)",
+    )
+    p.add_argument(
+        "--acceleration",
+        action="store_true",
+        help="include read-only, content-free prewarm/CCD/iGPU/prepacker/SI/NPU acceleration status",
+    )
+    p.add_argument(
+        "--prediction",
+        action="store_true",
+        help="include read-only, content-free prediction/KV-hook/RePrompt/W2 bundle status",
+    )
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser(
+        "next-prompt",
+        help="predict ranked read-only follow-up prompts (never executes or mutates)",
+    )
+    common(p)
+    p.add_argument("--prompt", default="", help="last user prompt text (redacted before scoring)")
+    p.add_argument("--last-tool", default="", help="last tool or command name")
+    p.add_argument(
+        "--outcome", choices=("ok", "error"), default="ok",
+        help="outcome of the previous turn (default: ok)",
+    )
+    p.add_argument(
+        "--top-k", type=int, default=3,
+        help="number of predictions to return (1..5, default: 3)",
+    )
+    p.set_defaults(func=cmd_next_prompt)
 
     p = sub.add_parser("diagnostics", help="redacted diagnostic bundle")
     common(p, ollama_flag=True)
@@ -2076,9 +3330,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate", help="apply pending schema migrations")
     common(p)
     p.add_argument("--store", choices=STORE_NAMES)
-    p.add_argument(
+    migrate_mode = p.add_mutually_exclusive_group()
+    migrate_mode.add_argument(
         "--adopt-epoch2", action="store_true",
         help="run the explicit crash-safe SPEC-5 epoch-2 bridge adoption",
+    )
+    migrate_mode.add_argument(
+        "--rehearse", action="store_true",
+        help="rehearse epoch-2 bridge migration on disposable copies without modifying source",
+    )
+    p.add_argument(
+        "--home", default=None,
+        help="quiescent snapshot directory for --rehearse (defaults to configured state home)",
     )
     p.set_defaults(func=cmd_migrate)
 
@@ -2095,6 +3358,15 @@ def build_parser() -> argparse.ArgumentParser:
         )
         common(bp)
         bp.add_argument("--target", help="backup repository directory")
+        if name == "list":
+            bp.add_argument(
+                "--history", action="store_true",
+                help="show read-only backup run history from operations.db",
+            )
+            bp.add_argument(
+                "--limit", type=int, default=5,
+                help="maximum history rows to return (1..50, default: 5)",
+            )
         if name == "prune":
             bp.add_argument(
                 "--keep", type=int, default=None,
@@ -2189,6 +3461,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--progressive-tools", action="store_true",
         help="with --native, expose tool search and load selected schemas on demand",
     )
+    p.add_argument(
+        "--inspect-external", action="store_true",
+        help="opt-in read-only inspection of approved external MCP safe_manifest() entries",
+    )
     p.set_defaults(func=cmd_mcp)
 
     p = sub.add_parser("drain", help="request graceful drain")
@@ -2255,6 +3531,21 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("--tolerance", type=float, default=0.0)
     hp.add_argument("--json", action="store_true")
     hp.set_defaults(func=cmd_eval_history)
+    rp = history_sub.add_parser("replay-retained", help="replay a retained minimized failure by digest")
+    rp.add_argument("--digest", required=True, help="retained minimized failure SHA-256 digest")
+    rp.add_argument(
+        "--candidate-outputs",
+        default=None,
+        help="path to JSON list of precomputed candidate step outputs (<= 1 MiB; never runs a model)",
+    )
+    rp.add_argument(
+        "--allowed-root",
+        default=None,
+        help="directory confining --candidate-outputs (defaults to current working directory)",
+    )
+    rp.add_argument("--evaluator-version", default="1", help="evaluator version identifier")
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(func=cmd_eval_history)
     hp = history_sub.add_parser(
         "record", help="append one precomputed aggregate result (never runs a model)"
     )
@@ -2271,9 +3562,34 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("--json", action="store_true")
     hp.set_defaults(func=cmd_eval_history)
 
+    p = sub.add_parser(
+        "retrieval-eval",
+        help="score a local labeled memory retrieval JSON dataset offline (read-only)",
+    )
+    p.add_argument("json_path", help="path to labeled retrieval evaluation JSON (<= 8 MiB)")
+    p.add_argument("--k", type=int, default=None, help="optional top-k cutoff (1..1000)")
+    p.add_argument("--json", action="store_true", help="emit JSON metrics")
+    p.set_defaults(func=cmd_retrieval_eval)
+
     p = sub.add_parser("artifact-mobility", help="explicit local fixed-peer artifact copy")
     p.error = lambda message: parser.exit(2, "artifact-mobility: INVALID_REQUEST\n")
     _add_mobility_arguments(p)
+
+    providers_p = sub.add_parser("providers", help="provider diagnostics")
+    providers_sub = providers_p.add_subparsers(dest="providers_command", required=True)
+    ps = providers_sub.add_parser("status", help="show sanitized batch coalescing status")
+    ps.add_argument(
+        "--refresh-inventory", action="store_true",
+        help="opt in to refreshing Ollama worker pool model inventory over admitted HTTP",
+    )
+    common(ps)
+    ps.set_defaults(func=cmd_providers)
+
+    gateway_p = sub.add_parser("gateway", help="gateway diagnostics")
+    gateway_sub = gateway_p.add_subparsers(dest="gateway_command", required=True)
+    gd = gateway_sub.add_parser("diagnostics", help="show sanitized batch coalescing diagnostics")
+    common(gd)
+    gd.set_defaults(func=cmd_gateway)
 
     from sonder_runtime.bootstrap.openrouter_cli import add_parser as add_openrouter_parser
 

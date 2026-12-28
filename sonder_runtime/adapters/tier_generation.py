@@ -132,15 +132,23 @@ def _thinking_advertised(graph, provider):
     The dispatcher has no public gateway accessor. Keep the narrow lookup here
     until it does; never aggregate provider_status (which probes unrelated tiers).
     """
+    from .fleet_admission import PressureGateway
     from .inference.request_tuning import advertised_features, THINKING_MARKERS
     from .provider_dispatch.gateway import ProviderDispatchGateway
     from .provider_dispatch.fallback import PreSendFallbackGateway
 
     gateway = getattr(graph, "model_gateway", None)
-    if isinstance(gateway, ProviderDispatchGateway):
-        gateway = gateway._providers.get(provider)
-    if isinstance(gateway, PreSendFallbackGateway):
-        gateway = gateway.primary
+    seen: set[int] = set()
+    while gateway is not None and id(gateway) not in seen:
+        seen.add(id(gateway))
+        if isinstance(gateway, PressureGateway):
+            gateway = gateway.inner
+        elif isinstance(gateway, ProviderDispatchGateway):
+            gateway = gateway._providers.get(provider)
+        elif isinstance(gateway, PreSendFallbackGateway):
+            gateway = gateway.primary
+        else:
+            break
     health = getattr(gateway, "health", None)
     if not callable(health):
         return False
@@ -158,6 +166,8 @@ def make_generate(factory, tier, args, options, *, graph, consent):
     queue = options.pop("queue", True)
     local = options.pop("local_only", False)
     kind = options.pop("generation_kind", None)
+    prompt_cache_key = options.pop("prompt_cache_key", None)
+    no_cache_retain = options.pop("no_cache_retain", None)
     tuning = {}
     if kind in ("decision", "json") and provider in provider_bridge.THINKING_PROVIDERS:
         env = dict(os.environ)
@@ -172,6 +182,11 @@ def make_generate(factory, tier, args, options, *, graph, consent):
                 apply_sampling_defaults(
                     tuning, str(args[0]), thinking=tuning.get("think", True), env=env, profile="decision",
                 )
+    if provider == "sonder_inference":
+        if no_cache_retain is True:
+            tuning["no_cache_retain"] = True
+        elif isinstance(prompt_cache_key, str) and prompt_cache_key.strip():
+            tuning["prompt_cache_key"] = prompt_cache_key.strip()
     if is_cloud_tier:
         options["cloud"] = True
     elif provider is not None:

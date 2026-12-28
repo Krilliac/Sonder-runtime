@@ -19,6 +19,8 @@ _TABLE_DDL = """CREATE TABLE IF NOT EXISTS verifier_learning_observations (
     receipt_id TEXT NOT NULL UNIQUE,
     receipt_json TEXT NOT NULL,
     observation_json TEXT NOT NULL,
+    project_scope TEXT GENERATED ALWAYS AS (COALESCE(json_extract(receipt_json, '$.project_scope'), '')) STORED,
+    principal_id TEXT GENERATED ALWAYS AS (COALESCE(json_extract(receipt_json, '$.principal_id'), '')) STORED,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );"""
 _UPDATE_TRIGGER_DDL = """CREATE TRIGGER IF NOT EXISTS verifier_learning_observations_immutable_update
@@ -37,6 +39,8 @@ ON verifier_learning_observations(
     json_extract(receipt_json, '$.workspace_scope'),
     json_extract(observation_json, '$.content')
 );"""
+_PROJECT_PRINCIPAL_INDEX_DDL = """CREATE INDEX IF NOT EXISTS verifier_learning_observations_project_principal
+ON verifier_learning_observations(project_scope, principal_id);"""
 
 
 def _json(value: object) -> str:
@@ -80,10 +84,70 @@ class SQLiteVerifierObservationRepository:
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
+        self._last_overflow = False
+        self._has_generated_scope_cols = False
+        self._connection.execute(_TABLE_DDL)
+        self._migrate_scope_columns()
         for statement in (
-            _TABLE_DDL, _UPDATE_TRIGGER_DDL, _DELETE_TRIGGER_DDL, _SUBJECT_INDEX_DDL,
+            _UPDATE_TRIGGER_DDL,
+            _DELETE_TRIGGER_DDL,
+            _SUBJECT_INDEX_DDL,
+            _PROJECT_PRINCIPAL_INDEX_DDL,
         ):
             self._connection.execute(statement)
+
+    def _migrate_scope_columns(self) -> None:
+        xinfo = self._connection.execute(
+            "PRAGMA table_xinfo(verifier_learning_observations)"
+        ).fetchall()
+        col_hidden = {str(row[1]): (int(row[6]) if len(row) > 6 else 0) for row in xinfo}
+        if (
+            col_hidden.get("project_scope", 0) in (2, 3)
+            and col_hidden.get("principal_id", 0) in (2, 3)
+        ):
+            self._has_generated_scope_cols = True
+            return
+        cols = set(col_hidden)
+        added = False
+        if "project_scope" not in cols:
+            self._connection.execute(
+                "ALTER TABLE verifier_learning_observations "
+                "ADD COLUMN project_scope TEXT NOT NULL DEFAULT ''"
+            )
+            added = True
+        if "principal_id" not in cols:
+            self._connection.execute(
+                "ALTER TABLE verifier_learning_observations "
+                "ADD COLUMN principal_id TEXT NOT NULL DEFAULT ''"
+            )
+            added = True
+        needs_backfill = added or bool(
+            self._connection.execute(
+                "SELECT 1 FROM verifier_learning_observations "
+                "WHERE (project_scope = '' AND COALESCE(json_extract(receipt_json, '$.project_scope'), '') != '') "
+                "OR (principal_id = '' AND COALESCE(json_extract(receipt_json, '$.principal_id'), '') != '') "
+                "LIMIT 1"
+            ).fetchone()
+        )
+        if needs_backfill:
+            with self._transaction():
+                self._connection.execute(
+                    "DROP TRIGGER IF EXISTS verifier_learning_observations_immutable_update"
+                )
+                try:
+                    self._connection.execute(
+                        "UPDATE verifier_learning_observations "
+                        "SET project_scope = COALESCE(json_extract(receipt_json, '$.project_scope'), ''), "
+                        "principal_id = COALESCE(json_extract(receipt_json, '$.principal_id'), '') "
+                        "WHERE project_scope = '' OR principal_id = ''"
+                    )
+                finally:
+                    self._connection.execute(_UPDATE_TRIGGER_DDL)
+
+    @property
+    def last_overflow(self) -> bool:
+        """True if the most recent scoped query hit its bounded row ceiling."""
+        return self._last_overflow
 
     _NEGATIVE_QUERY = (
         "SELECT receipt_json, observation_json FROM verifier_learning_observations "
@@ -167,11 +231,32 @@ class SQLiteVerifierObservationRepository:
                     "first verifier observation insert requires host producer authorization"
                 )
             try:
-                self._connection.execute(
-                    "INSERT INTO verifier_learning_observations"
-                    "(observation_id, receipt_id, receipt_json, observation_json) VALUES (?,?,?,?)",
-                    (observation.observation_id, receipt.receipt_id, receipt_payload, observation_payload),
-                )
+                if self._has_generated_scope_cols:
+                    self._connection.execute(
+                        "INSERT INTO verifier_learning_observations"
+                        "(observation_id, receipt_id, receipt_json, observation_json) "
+                        "VALUES (?,?,?,?)",
+                        (
+                            observation.observation_id,
+                            receipt.receipt_id,
+                            receipt_payload,
+                            observation_payload,
+                        ),
+                    )
+                else:
+                    self._connection.execute(
+                        "INSERT INTO verifier_learning_observations"
+                        "(observation_id, receipt_id, project_scope, principal_id, receipt_json, observation_json) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (
+                            observation.observation_id,
+                            receipt.receipt_id,
+                            receipt.project_scope,
+                            receipt.principal_id,
+                            receipt_payload,
+                            observation_payload,
+                        ),
+                    )
             except sqlite3.IntegrityError as exc:
                 raise ValueError("conflicting verifier receipt replay") from exc
         return observation
@@ -214,6 +299,63 @@ class SQLiteVerifierObservationRepository:
             (limit,),
         ).fetchall()
         return tuple(_decode_pair(row[0], row[1]) for row in rows)
+
+    def list_for_project_with_overflow(
+        self,
+        project: str,
+        *,
+        principal_id: str | None = None,
+        limit: int = 10_001,
+    ) -> tuple[tuple[tuple[VerifierReceipt, LearningObservation], ...], bool]:
+        """Filter by indexed ``project_scope`` and optional ``principal_id`` in SQL before ``LIMIT``.
+
+        Returns ``(pairs, overflow)`` where ``overflow`` is ``True`` when more
+        than ``limit`` matching rows exist.
+        """
+        if type(limit) is not int or not 1 <= limit <= 10_001:
+            raise ValueError("limit must be between 1 and 10001")
+        if not isinstance(project, str) or not project.strip():
+            self._last_overflow = False
+            return (), False
+        query_limit = limit + 1
+        if principal_id is not None:
+            if not isinstance(principal_id, str) or not principal_id.strip():
+                raise ValueError("principal_id must be a non-empty string when provided")
+            rows = self._connection.execute(
+                "SELECT receipt_json, observation_json "
+                "FROM verifier_learning_observations "
+                "WHERE project_scope = ? AND principal_id = ? "
+                "ORDER BY rowid LIMIT ?",
+                (project, principal_id, query_limit),
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                "SELECT receipt_json, observation_json "
+                "FROM verifier_learning_observations "
+                "WHERE project_scope = ? "
+                "ORDER BY rowid LIMIT ?",
+                (project, query_limit),
+            ).fetchall()
+        overflow = len(rows) > limit
+        self._last_overflow = overflow
+        if overflow:
+            rows = rows[:limit]
+        return tuple(_decode_pair(row[0], row[1]) for row in rows), overflow
+
+    def list_for_project(
+        self,
+        project: str,
+        *,
+        principal_id: str | None = None,
+        limit: int = 10_001,
+    ) -> tuple[tuple[VerifierReceipt, LearningObservation], ...]:
+        """Read-only project- and optional principal-scoped snapshot of persisted pairs."""
+        pairs, _overflow = self.list_for_project_with_overflow(
+            project,
+            principal_id=principal_id,
+            limit=limit,
+        )
+        return pairs
 
     def list(self, *, limit: int = 256) -> tuple[LearningObservation, ...]:
         if type(limit) is not int or not 1 <= limit <= 10_000:

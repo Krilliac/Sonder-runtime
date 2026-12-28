@@ -593,8 +593,25 @@ def model_request_from_ollama_payload(
             if key in {"reasoning_budget_tokens", "reasoning_budget_message"}:
                 if value is not None:
                     options[key] = value
+            elif provider == "sonder_inference" and key in {
+                "prompt_cache_key",
+                "no_cache_retain",
+                "cache_prompt",
+            }:
+                if value is not None:
+                    options[key] = value
             elif key in _FORWARDED_OPTIONS or key == "sampling_profile":
                 options[key] = value
+    if provider == "sonder_inference":
+        if isinstance(raw_options, Mapping):
+            for cache_opt in ("no_cache_retain", "cache_prompt", "prompt_cache_key"):
+                if cache_opt in raw_options and raw_options[cache_opt] is not None:
+                    options.setdefault(cache_opt, raw_options[cache_opt])
+        for top_opt in ("no_cache_retain", "cache_prompt", "prompt_cache_key"):
+            if top_opt in payload and payload[top_opt] is not None:
+                options.setdefault(top_opt, payload[top_opt])
+        if options.get("no_cache_retain") is True or options.get("cache_prompt") is False:
+            options.pop("prompt_cache_key", None)
     # The bridge accepts reasoning controls in the legacy options object too;
     # the inference gateway maps them onto its request contract.
     if provider in THINKING_PROVIDERS:

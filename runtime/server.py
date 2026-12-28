@@ -1277,6 +1277,9 @@ from sonder_runtime.adapters.observability.trace_buffer import (
     _TURN_TRACES,
     _capture_turn,
     _format_trace,
+    extract_embed_result,
+    recall_summary_from_page,
+    turn_inspect_extra_lines,
 )
 from sonder_runtime.adapters.command_parsing import (
     _parse_game_campaign_command,
@@ -2850,6 +2853,9 @@ def _mcp_command(arg: str) -> str:
     action = str(arg or "status").strip().lower() or "status"
     if action in {"status", "show", "audit", "list"}:
         return format_mcp_runtime()
+    if action in {"external", "external-manifest", "external-manifests"}:
+        from sonder_runtime.bootstrap.operator_surfaces import inspect_external_mcp_from_config
+        return inspect_external_mcp_from_config(getattr(_APP_GRAPH, "config", None))
     if action == "refresh":
         refreshed = mcp.refresh_if_changed()
         prefix = (
@@ -3683,8 +3689,12 @@ def control_command(prompt: str, history=None, session="", project="",
         if not uses_tool_arguments(arg):
             return execute_master_command(arg, orchestrate=master_orchestrate,
                                           capacity=master_orchestrator.capacity, project=project)
-    if cmd in ("/agents", "/masterstatus"):
+    if cmd == "/agents":
+        return agents_command(arg, project=project) if arg.strip() else master_status()
+    if cmd == "/masterstatus":
         return master_status()
+    if cmd == "/providers":
+        return providers_command(arg)
     if cmd in ("/capacity", "/agentcapacity"):
         requested, usage = _control_commands_core.parse_capacity_arg(arg)
         return usage or master_capacity(requested)
@@ -3930,24 +3940,22 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
                  embedding) so record_outcome can ground and distill it.
     """
     from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
-    handled, tool_reply = _chat_run_backend.maybe_answer_chat_tools(
-        chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
-        num_predict=num_predict, num_ctx=num_ctx, keep_alive=_keep_alive_for(model),
-        local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
-        system=effective_system, prompt=prompt, history=history, top_k=top_k,
-    )
-    if handled:
-        return tool_reply, None, None
     effective_system, playbook_selection = _chat_tool_manifest.manifest_last(effective_system, playbook_context.augment(  # the turn's own tools block stays last
         effective_system, prompt, cloud=cloud or _is_cloud_model_name(model) or _provider_bridge.hosted_rung_active() or not augment or _reference_lookup_lanes.lookup_turn(model),
     ))
-    gen = _chat_observers.timed_generate(model_call_observer, cloud, _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
-        _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
-        cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
-    ))  # samples only the generate call, not embedding/retrieval/DB
-    qv = embeddings.embed(prompt)
+    gen = _chat_run_backend.wrap_chat_tools_generate(
+        _chat_observers.timed_generate(model_call_observer, cloud, _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
+            _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
+            cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
+        )),  # samples only the generate call, not embedding/retrieval/DB
+        chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud,
+        temperature=temperature, num_predict=num_predict, num_ctx=num_ctx, keep_alive=_keep_alive_for(model),
+        local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
+        system=effective_system, top_k=top_k,
+    )
+    qv, embed_fallback_reason = extract_embed_result(embeddings.embed_result(prompt))
     if not embeddings.valid_vector(qv):
-        qv = None
+        qv, embed_fallback_reason = None, ""
     augment = augment and not _provider_bridge.hosted_rung_active()  # no local memory to hosted rungs
     if qv is None and augment and _provider_bridge.active_rung() is not None:
         # Recall ranks by the Ollama embedder even when generation runs on
@@ -3958,16 +3966,15 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         )
     blob = embeddings.to_blob(qv) if qv else None
     embedding_provenance = embeddings.provenance(qv) if qv else {}
+    recall_diag = None
     if augment:
-        recalls = (
-            _application().recall.retrieve(
-                conn, prompt, qv=qv, exclude_session=session_id,
-                project=project,
-                embedding_model=embedding_provenance.get("model"),
-                embedding_revision=embedding_provenance.get("revision"),
+        if project is not None:
+            recalls, recall_diag = _chat_run_backend.retrieve_recalls_compat(
+                _application().recall, conn, prompt, qv=qv, exclude_session=session_id, project=project,
+                embedding_model=embedding_provenance.get("model"), embedding_revision=embedding_provenance.get("revision"), summary_fn=recall_summary_from_page,
             )
-            if project is not None else []
-        )
+        else:
+            recalls = []
         facts = _preference_facts(conn, prompt, project=project)
         # Kept SEPARATE from the preferences rather than appended to them. The
         # facts block is bounded, and a single list spent in order let twelve
@@ -4007,6 +4014,11 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         _prefix_cache.observe_chat_turn(effective_system, model=model, cloud=cloud, bridged=_provider_bridge.active_rung, response_meta=getattr(gen, "last_response_meta", None))
         if augment or str(project or "").startswith("http-project-"):
             _capture_preferences(conn, prompt, source_interaction=iid, scope="project:%s" % project if project else "global")
+        if isinstance(tctx, dict):
+            if recall_diag is not None:
+                tctx["recall"] = recall_diag
+            if embed_fallback_reason:
+                tctx["embed_fallback_reason"] = embed_fallback_reason
         return resp, iid, tctx
     resp, iid = orchestrator.run_with_learning(
         conn, prompt, tier, gen, retrieve_fn=retrieve_fn, history=history,
@@ -4958,11 +4970,16 @@ def _bridge_provider_for_tier(tier_label, cloud=False):
 
 def _bridge_endpoint_is_loopback(provider):
     """Hostedness of an endpoint-configured rung follows the live graph's endpoint."""
-    return _legacy_chat_bridge.endpoint_is_loopback(provider, _APP_GRAPH)
+    live_graph = getattr(sys.modules.get("server"), "_APP_GRAPH", None) or _APP_GRAPH
+    return _legacy_chat_bridge.endpoint_is_loopback(provider, live_graph)
 
+
+def _bridge_native_tools_supported(provider):
+    live_graph = getattr(sys.modules.get("server"), "_APP_GRAPH", None) or _APP_GRAPH
+    return _legacy_chat_bridge.native_tools_supported(provider, live_graph)
 
 _provider_bridge.set_endpoint_locality_probe(_bridge_endpoint_is_loopback)
-_provider_bridge.set_native_tools_probe(lambda provider: _legacy_chat_bridge.native_tools_supported(provider, _APP_GRAPH))
+_provider_bridge.set_native_tools_probe(_bridge_native_tools_supported)
 
 
 def _bridge_operation_context(timeout, cancel_check):
@@ -7056,7 +7073,7 @@ def _answer_with_history_impl(
             reply_num_predict = _chat_reply_num_predict(explicit=_explicit_serve_selection(tier, ""))
             try:
                 from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
-                _handled_tools, _tool_resp = _chat_run_backend.maybe_answer_chat_tools(
+                _handled_tools, _tool_resp = (False, None) if learn else _chat_run_backend.maybe_answer_chat_tools(
                     chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
@@ -7565,10 +7582,10 @@ def parallel_generate_run(
     )
     requested_workers, (max_workers, pool_capacity) = max_workers, _ollama_reporting.clamp_workers(
         max_workers, pool=OLLAMA_POOL, model=model, cloud=cloud, bridged=lambda: _bridge_provider_for_tier(tier))
-    gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud)
-    started = time.time()
-    generation_results = [None] * variants
-    fanin = CandidateFanIn(prompt, check)
+    coalescing_plan = _campaign_helpers_core.plan_parallel_candidates(prompt, variants, system=system, model=model, no_cache_retain=cloud)
+    gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud,
+                              prompt_cache_key=coalescing_plan.groups[0].cache_key if (not cloud and coalescing_plan.groups) else None)
+    started, generation_results, fanin = time.time(), [None] * variants, CandidateFanIn(prompt, check)
     fanin.bind_generator(gen)
 
     def one(i):
@@ -7581,34 +7598,15 @@ def parallel_generate_run(
             fanin.require_complete_generation(gen)
             code = grounding.extract_code_block(response)
             if not code:
-                return {
-                    "index": i,
-                    "name": "candidate-%d" % (i + 1),
-                    "ok": False,
-                    "output": "no Python code block returned",
-                    "seconds": 0,
-                    "response": response[:1200],
-                }
+                return {"index": i, "name": "candidate-%d" % (i + 1), "ok": False,
+                        "output": "no Python code block returned", "seconds": 0, "response": response[:1200]}
             ok, out = grounding.run_code(code, check, timeout=timeout, compile_first=True)
-            return {
-                "index": i,
-                "name": "candidate-%d" % (i + 1),
-                "ok": bool(ok),
-                "output": out,
-                "seconds": 0,
-                "code": code,
-            }
+            return {"index": i, "name": "candidate-%d" % (i + 1), "ok": bool(ok), "output": out, "seconds": 0, "code": code}
         except Exception as e:
-            return {
-                "index": i,
-                "name": "candidate-%d" % (i + 1),
-                "ok": False,
-                "output": "ERROR: %s" % e,
-                "seconds": 0,
-            }
+            return {"index": i, "name": "candidate-%d" % (i + 1), "ok": False, "output": "ERROR: %s" % e, "seconds": 0}
 
     with owned_runtime_pool(max_workers=max_workers) as pool:
-        futures = {pool.submit(fanin.produce, one, i): i for i in range(variants)}
+        futures = {pool.submit(fanin.produce, one, i): i for i in coalescing_plan.scheduled_indices}
         for future in as_completed(futures):
             result = fanin.consume(future.result(), futures[future])
             generation_results[result["index"]] = result
@@ -7662,9 +7660,8 @@ def parallel_generate_run_languages(
     cloud = _is_cloud_tier(tier, model)
     requested_workers, (max_workers, pool_capacity) = max_workers, _ollama_reporting.clamp_workers(
         max_workers, pool=OLLAMA_POOL, model=model, cloud=cloud, bridged=lambda: _bridge_provider_for_tier(tier))
-    started = time.time()
-    results = [None] * len(jobs)
-    fanin = CandidateFanIn(prompt, check)
+    started, results, fanin = time.time(), [None] * len(jobs), CandidateFanIn(prompt, check)
+    coalescing_plan = _campaign_helpers_core.plan_parallel_language_candidates(prompt, jobs, model=model, no_cache_retain=cloud)
 
     def one(index, lang, variant):
         fence = lang
@@ -7673,7 +7670,8 @@ def parallel_generate_run_languages(
             "No prose outside the code block. Avoid interactive input and unbounded loops."
             % (lang, fence)
         )
-        gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud)
+        gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud,
+                                  prompt_cache_key=coalescing_plan.item_cache_keys[index] if not cloud else None)
         fanin.bind_generator(gen)
         candidate_prompt = (
             "%s\n\nGenerate %s candidate %d. It must compile and terminate quickly."
@@ -7684,45 +7682,18 @@ def parallel_generate_run_languages(
             fanin.require_complete_generation(gen)
             code = grounding.extract_code_block(response, lang)
             if not code:
-                return {
-                    "index": index,
-                    "name": "%s-%d" % (lang, variant),
-                    "language": lang,
-                    "ok": False,
-                    "output": "no %s code block returned" % lang,
-                    "seconds": 0,
-                }
+                return {"index": index, "name": "%s-%d" % (lang, variant), "language": lang,
+                        "ok": False, "output": "no %s code block returned" % lang, "seconds": 0}
             ok, out = _powershell_gate.run_generated_code(
-                grounding.run_language_code, code,
-                language=lang,
-                extra=check,
-                timeout=timeout,
-                execute=True,
-            )
-            return {
-                "index": index,
-                "name": "%s-%d" % (lang, variant),
-                "language": lang,
-                "ok": bool(ok),
-                "output": out,
-                "seconds": 0,
-                "code": code,
-            }
+                grounding.run_language_code, code, language=lang, extra=check, timeout=timeout, execute=True)
+            return {"index": index, "name": "%s-%d" % (lang, variant), "language": lang,
+                    "ok": bool(ok), "output": out, "seconds": 0, "code": code}
         except Exception as e:
-            return {
-                "index": index,
-                "name": "%s-%d" % (lang, variant),
-                "language": lang,
-                "ok": False,
-                "output": "ERROR: %s" % e,
-                "seconds": 0,
-            }
+            return {"index": index, "name": "%s-%d" % (lang, variant), "language": lang,
+                    "ok": False, "output": "ERROR: %s" % e, "seconds": 0}
 
     with owned_runtime_pool(max_workers=max_workers) as pool:
-        futures = {
-            pool.submit(fanin.produce, one, index, lang, variant): index
-            for index, (lang, variant) in enumerate(jobs)
-        }
+        futures = {pool.submit(fanin.produce, one, idx, jobs[idx][0], jobs[idx][1]): idx for idx in coalescing_plan.scheduled_indices}
         for future in as_completed(futures):
             result = fanin.consume(future.result(), futures[future])
             results[result["index"]] = result
@@ -8174,7 +8145,7 @@ def context_health_data(session: str = "", project: str = "") -> dict:
         tokens_from_chars = staticmethod(_rough_token_count_from_chars)
         bar = staticmethod(_health_bar)
 
-    return ContextHealthService(
+    snapshot = ContextHealthService(
         identity=_Identity(),
         repository=_Repository(),
         policy=context_policy,
@@ -8186,6 +8157,30 @@ def context_health_data(session: str = "", project: str = "") -> dict:
             state_home=str(sonder_paths.default_home()),
         ),
     ).snapshot(session=session, project=project)
+    try:
+        from sonder_runtime.bootstrap.app import built_default_app as _built_app
+
+        _app = _built_app()
+        _planner = getattr(_app, "context_planning", None) if _app is not None else None
+        _tel = getattr(_planner, "prefix_cache_telemetry", None) if _planner is not None else None
+        if _tel is not None:
+            _allowed_reasons = ("hit", "cold_start", "identity_changed", "version_changed", "prefix_changed")
+            _raw_reasons = getattr(_tel, "reasons", {}) or {}
+            _last_reason = getattr(_tel, "last_reason", None)
+            snapshot["prefix_cache"] = {
+                "hits": int(getattr(_tel, "hits", 0)),
+                "misses": int(getattr(_tel, "misses", 0)),
+                "writes": int(getattr(_tel, "writes", 0)),
+                "last_reason": _last_reason if _last_reason in _allowed_reasons else None,
+                "reasons": {
+                    key: int(_raw_reasons[key])
+                    for key in _allowed_reasons
+                    if key in _raw_reasons
+                },
+            }
+    except Exception:
+        pass
+    return snapshot
 
 
 @mcp.tool()
@@ -8274,11 +8269,14 @@ from sonder_runtime.application.tasks.account_scope import (
 
 
 def _task_service(conn):
+    from sonder_runtime.bootstrap.training import current_task_revision_port
+
     return task_use_cases.TaskService(
         task_state_adapter.LegacyTaskRepository(
             conn, default_account_scope=active_task_account_scope(),
         ),
         task_state_adapter.LegacyChecklistEventSink(activity_tracker.set_checklist),
+        revision_port=current_task_revision_port(), observatory_emit=task_use_cases.get_default_task_schedule_emitter(),
     )
 
 
@@ -8487,14 +8485,11 @@ def task_ledger(
     _maybe_live_reload()
     conn = _open_db()
     try:
-        ledger = _task_service(conn).task_ledger(
+        snapshot = _task_service(conn).task_ledger_snapshot(
             goal_id, replan_count=replan_count,
             last_replan_reason=last_replan_reason or None,
         )
-        return json.dumps(
-            {"ledger": ledger.to_dict(), "digest": ledger.digest()},
-            indent=2, sort_keys=True,
-        )
+        return json.dumps(snapshot, indent=2, sort_keys=True)
     except Exception as e:
         return json.dumps({"error": str(e)}, sort_keys=True)
     finally:
@@ -9355,6 +9350,10 @@ def master_status(include_finished: bool = True, limit: int = 20) -> str:
     return master_orchestrator.format_snapshot(
         master_orchestrator.snapshot(include_finished=include_finished, limit=limit)
     )
+
+
+from sonder_runtime.bootstrap.operator_surfaces import make_server_operator_surfaces as _make_ops
+retained_agents_discover, retained_agent_send, retained_agent_receive, agents_command, providers_command = _make_ops(sys.modules[__name__])
 
 
 def execution_status_data(
@@ -10360,6 +10359,7 @@ def turn_inspect(index: int = 0, full_prompt: bool = False, token: str = "") -> 
     ]
     lines += ["    " + line for line in (turn["prompt"] or "(none)").splitlines()[:20]]
     lines += ["", "  lessons retrieved: %d" % len(turn["lessons"])]
+    lines.extend(turn_inspect_extra_lines(turn))
     lines += ["  prompts: " + (", ".join("%s=%s" % i for i in turn.get("prompts", {}).items()) or "(none recorded)")]
     lines += ["    - " + text for text in turn["lessons"]]
     lines += ["", "  exact prompt sent to the model:"]
@@ -10680,29 +10680,27 @@ def file_find(
 
 @mcp.tool()
 def repository_symbol_index(
-    path: str = ".",
-    glob: str = "*",
-    language: str = "",
-    max_files: int = 200,
-    max_total_bytes: int = 2_000_000,
-    max_file_bytes: int = 256_000,
-    max_symbols: int = 2_000,
-    token: str = "",
-    approval: str = "",
-    extra_roots: str = "",
+    path: str = ".", glob: str = "*", language: str = "",
+    max_files: int = 200, max_total_bytes: int = 2_000_000,
+    max_file_bytes: int = 256_000, max_symbols: int = 2_000,
+    token: str = "", approval: str = "", extra_roots: str = "",
+    query: str = "", top_k: int | None = None,
 ) -> str:
     """Build a bounded read-only declaration index inside one guarded repository.
 
     Uses Python AST and conservative stdlib-only extraction for JavaScript,
     TypeScript, C, C++, C#, Rust, and Go. It never executes repository content,
-    follows symlinks, shells out, or accesses the network.
+    follows symlinks, shells out, or accesses the network. Optional ``query``
+    reranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).
     """
     _maybe_live_reload()
     started = time.time()
-    args = {
-        "path": path, "glob": glob, "language": language,
-        "max_files": max_files, "max_total_bytes": max_total_bytes,
-        "max_file_bytes": max_file_bytes, "max_symbols": max_symbols,
+    args: dict[str, object] = {
+        "path": path, "glob": glob, "language": language, "max_files": max_files,
+        "max_total_bytes": max_total_bytes, "max_file_bytes": max_file_bytes,
+        "max_symbols": max_symbols,
+        **({"rerank": True} if query and query.strip() else {}),
+        **({"top_k": top_k} if top_k is not None else {}),
     }
     try:
         trusted_roots = extra_roots if _file_bypass_allowed(token, approval) else ""
@@ -10711,22 +10709,18 @@ def repository_symbol_index(
             max_total_bytes=max_total_bytes, max_file_bytes=max_file_bytes,
             max_symbols=max_symbols, extra_roots=trusted_roots,
         )
+        if query and query.strip():
+            data = symbol_index.rerank_symbols(data, query, top_k=top_k)
     except Exception as exc:
-        _record_direct_tool(
-            "repository_symbol_index", args, ok=False, started=started,
-            summary=str(exc),
-        )
+        _record_direct_tool("repository_symbol_index", args, ok=False, started=started, summary=str(exc))
         return "ERROR: %s" % exc
-    summary = "%d file(s), %d symbol(s)%s" % (
+    summary = "%d file(s), %d symbol(s)%s%s" % (
         data["files"], len(data["symbols"]),
         ", truncated" if data["truncated"] else "",
+        ", reranked=R3" if data.get("rerank") else "",
     )
-    _record_direct_tool(
-        "repository_symbol_index", args, ok=True, started=started, summary=summary,
-    )
-    activity_tracker.record_event(
-        "repository_symbol_index", summary=summary, path=data["root"],
-    )
+    _record_direct_tool("repository_symbol_index", args, ok=True, started=started, summary=summary)
+    activity_tracker.record_event("repository_symbol_index", summary=summary, path=data["root"])
     return symbol_index.format_index(data)
 
 
@@ -11323,6 +11317,7 @@ def file_write(
             "create_directory", created_directory, summary="parent created by file_write",
         )
     _record_file_activity("write", data, preview=content, preview_kind="content")
+    from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "file_write", data, invalidated=(mode == "append"))
     return _format_file_result("file write", data)
 
 
@@ -11535,6 +11530,7 @@ def text_patch(
                 preview=patch,
                 preview_kind="diff",
             )
+        from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "text_patch", data, invalidated=False)
     return output
 
 
@@ -11564,6 +11560,7 @@ def file_edit(
     _record_file_activity(
         "edit", data, preview=diff_preview, preview_kind="diff",
     )
+    from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "file_edit", data, invalidated=False)
     return _format_file_result("file edit", data)
 
 
@@ -12760,6 +12757,7 @@ def apply_patch(
         return "ERROR: %s" % exc
     output = _format_run_result("apply patch%s" % (" (check)" if check_only else ""), data)
     _record_direct_tool("apply_patch", args, ok=data.get("ok", False), started=started, summary="exit %s" % data.get("returncode"), output=output)
+    if not check_only and data.get("ok", False): from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "apply_patch", data, invalidated=True)
     return output
 
 
@@ -20975,6 +20973,9 @@ def _runtime_policy_refresh_status() -> str:
     return _format_runtime_policy_status(runtime_policy_data(), live=True)
 
 
+from sonder_runtime.bootstrap.acceleration_status import revoke_kv_prefix_hint  # noqa: E402,F401
+
+
 def npu_fallback_status_data() -> dict:
     """Enum-only NPU fallback state suitable for summary-mode status APIs."""
     try:
@@ -21154,10 +21155,14 @@ def self_heal_repair(apply: bool = False) -> str:
 
 
 def _diagnostics_ollama_model_lines() -> list[str]:
-    return _ollama_reporting.model_inventory_lines(
-        OLLAMA_POOL, get_tags=lambda: _get("/v1/models"), member_tags=_pool_member_tags,
-        require_endpoint=_require_ollama_endpoint,
-        names=lambda payload: _inventory_model_names(_inventory_rows_policy(payload, "/v1/models")))
+    from sonder_runtime.adapters.inference.pool_model_catalog import cached_model_capability_lines
+    return [
+        *_ollama_reporting.model_inventory_lines(
+            OLLAMA_POOL, get_tags=lambda: _get("/v1/models"), member_tags=_pool_member_tags,
+            require_endpoint=_require_ollama_endpoint,
+            names=lambda payload: _inventory_model_names(_inventory_rows_policy(payload, "/v1/models"))),
+        *cached_model_capability_lines(OLLAMA_POOL),
+    ]
 
 
 @mcp.tool()

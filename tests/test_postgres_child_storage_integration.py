@@ -987,93 +987,6 @@ def _validate_resume(checkpoint, source, *, epoch):
     )
 
 
-@pytest.mark.parametrize("cut", ["after_receipt", "in_cas", "after_cas"])
-def test_actual_pair_checkpoint_cuts_never_pass_the_settled_journal(
-    repository, tmp_path, monkeypatch, cut
-):
-    from sonder_runtime.application.context import local_owner_context
-    from sonder_runtime.application.execution.effect_journal import EffectState
-    from sonder_runtime.application.execution.worker_bindings import journaled_effect
-    from sonder_runtime.application.ports.subagents import SubagentStatus
-    from sonder_runtime.application.subagents.continuable import (
-        checkpoint_state_digest,
-    )
-    from sonder_runtime.application.subagents.durable_continuation import (
-        DurableContinuationService,
-    )
-
-    journal, source, binding, stamp = _provenance_journal(tmp_path)
-    root_id = "pg-provenance-root-" + uuid.uuid4().hex
-    child_id = "pg-provenance-" + uuid.uuid4().hex
-    service = DurableContinuationService(repository, checkpoint_provenance=stamp)
-    service.register_root(root_id, SubagentBudget(max_steps=8))
-    fired = (
-        _cut_checkpoint_cas(repository, monkeypatch, child_id, 1)
-        if cut == "in_cas" else []
-    )
-
-    def runner(_state, save, _control):
-        save({"phase": "before"}, "before")
-        journaled_effect(  # The journal receipt commits before the next save.
-            binding, operation_id="op-write-1", idempotency_key="write-1",
-            request={"key": "write-1"}, invoke=lambda: "done",
-            receipt_key="receipt:write-1",
-        )
-        if cut == "after_receipt":
-            raise _Cut("host stopped after the journal receipt")
-        save({"phase": "after"}, "after")
-        if cut == "after_cas":
-            raise _Cut("host stopped after the checkpoint compare-and-set")
-        return "unreachable"
-
-    handle = service.spawn(
-        SubagentRequest(root_id, "bounded provenance fixture", SubagentBudget(max_steps=8), child_id),
-        local_owner_context(correlation_id="pg-provenance-" + cut),
-        runner,
-    )
-    try:
-        handle.result(10)
-    except Exception:
-        pass  # A storage cut surfaces as the service's storage failure.
-    assert service.close(5)
-    if cut == "in_cas":
-        assert len(fired) == 1  # The cut really ran inside the open transaction.
-        monkeypatch.undo()
-
-    record = repository.get(child_id)
-    checkpoint = record.checkpoint
-    provenance = checkpoint.provenance
-    receipts = journal.effects_since(_PROVENANCE_RUN, 0).records
-    assert [(item.idempotency_key, item.state) for item in receipts] == [
-        ("write-1", EffectState.COMPLETED),
-    ]
-    assert provenance is not None and provenance.digest_valid
-    assert provenance.child_id == child_id
-    assert provenance.settled_position <= journal.settled_high_water(_PROVENANCE_RUN)
-    assert provenance.state_digest == checkpoint_state_digest(checkpoint.state)
-    if cut == "after_cas":
-        assert (checkpoint.sequence, checkpoint.state, provenance.settled_position) == (
-            1, {"phase": "after"}, 1,
-        )
-    else:
-        assert (checkpoint.sequence, checkpoint.state, provenance.settled_position) == (
-            0, {"phase": "before"}, 0,
-        )
-    if cut == "in_cas":
-        # The rolled-back save leaves its admitted intent without a receipt:
-        # the child stays fenced as an ambiguous mutation.
-        assert repository.unresolved_mutation(child_id) is not None
-    else:
-        assert record.status is SubagentStatus.FAILED and record.recovery_required
-
-    journal.claim_owner(_PROVENANCE_RUN, _PROVENANCE_WORKER, 2)
-    decision = _validate_resume(checkpoint, source, epoch=2)
-    assert decision.allowed, decision.detail
-    settled = decision.receipts if cut == "after_cas" else decision.later_receipts
-    assert tuple(settled) == ("write-1",)
-    assert settled["write-1"].receipt_key == "receipt:write-1"
-
-
 def test_actual_pair_refuses_superseded_and_foreign_checkpoint_provenance(
     repository, tmp_path
 ):
@@ -1407,3 +1320,93 @@ def test_actual_pair_resume_refuses_a_swapped_journal_identity(
         application.close_providers(timeout=10)
     assert (tmp_path / "workspace" / "append.txt").read_text(encoding="utf-8") == "x"
     assert (tmp_path / "runner-trace.log").read_text(encoding="utf-8").splitlines() == ["wrote"]
+
+
+# Keep last in this shared-DB module: the `in_cas` case intentionally leaves an
+# unresolved RUNNING mutation row in PostgreSQL, which fail-closes subsequent
+# full-application `ContinuationRecoveryGate` startups against the same DB.
+@pytest.mark.parametrize("cut", ["after_receipt", "in_cas", "after_cas"])
+def test_actual_pair_checkpoint_cuts_never_pass_the_settled_journal(
+    repository, tmp_path, monkeypatch, cut
+):
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.application.execution.effect_journal import EffectState
+    from sonder_runtime.application.execution.worker_bindings import journaled_effect
+    from sonder_runtime.application.ports.subagents import SubagentStatus
+    from sonder_runtime.application.subagents.continuable import (
+        checkpoint_state_digest,
+    )
+    from sonder_runtime.application.subagents.durable_continuation import (
+        DurableContinuationService,
+    )
+
+    journal, source, binding, stamp = _provenance_journal(tmp_path)
+    root_id = "pg-provenance-root-" + uuid.uuid4().hex
+    child_id = "pg-provenance-" + uuid.uuid4().hex
+    service = DurableContinuationService(repository, checkpoint_provenance=stamp)
+    service.register_root(root_id, SubagentBudget(max_steps=8))
+    fired = (
+        _cut_checkpoint_cas(repository, monkeypatch, child_id, 1)
+        if cut == "in_cas" else []
+    )
+
+    def runner(_state, save, _control):
+        save({"phase": "before"}, "before")
+        journaled_effect(  # The journal receipt commits before the next save.
+            binding, operation_id="op-write-1", idempotency_key="write-1",
+            request={"key": "write-1"}, invoke=lambda: "done",
+            receipt_key="receipt:write-1",
+        )
+        if cut == "after_receipt":
+            raise _Cut("host stopped after the journal receipt")
+        save({"phase": "after"}, "after")
+        if cut == "after_cas":
+            raise _Cut("host stopped after the checkpoint compare-and-set")
+        return "unreachable"
+
+    handle = service.spawn(
+        SubagentRequest(root_id, "bounded provenance fixture", SubagentBudget(max_steps=8), child_id),
+        local_owner_context(correlation_id="pg-provenance-" + cut),
+        runner,
+    )
+    try:
+        handle.result(10)
+    except Exception:
+        pass  # A storage cut surfaces as the service's storage failure.
+    assert service.close(5)
+    if cut == "in_cas":
+        assert len(fired) == 1  # The cut really ran inside the open transaction.
+        monkeypatch.undo()
+
+    record = repository.get(child_id)
+    checkpoint = record.checkpoint
+    provenance = checkpoint.provenance
+    receipts = journal.effects_since(_PROVENANCE_RUN, 0).records
+    assert [(item.idempotency_key, item.state) for item in receipts] == [
+        ("write-1", EffectState.COMPLETED),
+    ]
+    assert provenance is not None and provenance.digest_valid
+    assert provenance.child_id == child_id
+    assert provenance.settled_position <= journal.settled_high_water(_PROVENANCE_RUN)
+    assert provenance.state_digest == checkpoint_state_digest(checkpoint.state)
+    if cut == "after_cas":
+        assert (checkpoint.sequence, checkpoint.state, provenance.settled_position) == (
+            1, {"phase": "after"}, 1,
+        )
+    else:
+        assert (checkpoint.sequence, checkpoint.state, provenance.settled_position) == (
+            0, {"phase": "before"}, 0,
+        )
+    if cut == "in_cas":
+        # The rolled-back save leaves its admitted intent without a receipt:
+        # the child stays fenced as an ambiguous mutation.
+        assert repository.unresolved_mutation(child_id) is not None
+    else:
+        assert record.status is SubagentStatus.FAILED and record.recovery_required
+
+    journal.claim_owner(_PROVENANCE_RUN, _PROVENANCE_WORKER, 2)
+    decision = _validate_resume(checkpoint, source, epoch=2)
+    assert decision.allowed, decision.detail
+    settled = decision.receipts if cut == "after_cas" else decision.later_receipts
+    assert tuple(settled) == ("write-1",)
+    assert settled["write-1"].receipt_key == "receipt:write-1"

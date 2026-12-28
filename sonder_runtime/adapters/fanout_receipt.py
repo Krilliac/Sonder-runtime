@@ -42,7 +42,7 @@ def synthesis_rows(run, rows):
             error = "unknown truncation truth for legacy answer preview"
         elif row.get("answer_truncated"):
             error = "truncated answer previews are not complete artifacts"
-        elif row.get("done_reason") in ("length", "max_tokens", "max_output_tokens"):
+        elif fanout_store._done_reason(row.get("done_reason")) == "length":
             error = "provider output is truncated"
         elif not isinstance(row.get("answer"), str):
             error = "fanout receipt has a non-text answer preview"

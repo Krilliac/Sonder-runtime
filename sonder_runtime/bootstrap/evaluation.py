@@ -117,6 +117,62 @@ class HostEvaluationService(EvaluationApplicationService):
         self._require_current_corpus(proposal_id)
         return super().promote(proposal_id, evidence_digest, attended=attended)
 
+    def inspect_suite(self, suite_id: str, version: str) -> dict[str, object]:
+        """Resolve an immutable suite strictly by ``(suite_id, version)`` (Wave-7 #9).
+
+        Fails closed with ``EvaluationLifecycleError`` and never falls back to a
+        same-named filesystem path when the suite or version is unknown.
+        """
+        if not isinstance(suite_id, str) or not suite_id.strip() or len(suite_id) > 128:
+            raise EvaluationLifecycleError("invalid evaluation suite_id")
+        if not isinstance(version, str) or not version.strip() or len(version) > 64:
+            raise EvaluationLifecycleError("invalid evaluation suite version")
+        suite = self.resolve_suite(suite_id.strip(), version.strip())
+        if suite is None:
+            raise EvaluationLifecycleError(
+                f"unknown evaluation suite '{suite_id.strip()}@{version.strip()}'"
+            )
+        return {
+            "suite_id": suite.suite_id,
+            "version": suite.version,
+            "dimension_count": len(suite.dimensions),
+            "metric_names": list(suite.metric_names),
+            "digest": suite.digest,
+            "source": "catalog",
+        }
+
+    def replay_retained_failure(
+        self,
+        failure_digest: str,
+        evaluator_factory,
+        *,
+        evaluator_version: str = "1",
+    ) -> dict[str, object]:
+        """Host entrypoint for authorized replay of retained minimized failures (Wave-8 #15)."""
+        return super().replay_retained_failure(
+            failure_digest, evaluator_factory, evaluator_version=evaluator_version
+        )
+
+    def retain_minimized_failure(
+        self,
+        expected,
+        evaluator_factory,
+        policy=None,
+        *,
+        baseline_factory=None,
+        max_evaluations: int = 256,
+        proposal_id: str | None = None,
+    ):
+        """Host entrypoint to minimize and retain a diverging evaluation trajectory (Wave-12 Orphan #4)."""
+        return self.minimize_and_retain_failure(
+            expected,
+            evaluator_factory,
+            policy,
+            baseline_factory=baseline_factory,
+            max_evaluations=max_evaluations,
+            proposal_id=proposal_id,
+        )
+
 
 def compose_evaluation_service(
     repository: SessionRepository,

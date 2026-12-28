@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 from sonder_runtime.platform.logging import REDACTION_FAILED, Redactor
 
 REDACTION_VERSION = 1
@@ -307,17 +308,17 @@ class OperationsStore:
             finally:
                 conn.close()
 
-    def list_backup_runs(self, limit: int = 50) -> list[dict]:
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                "SELECT backup_id, started_at_utc, completed_at_utc, status,"
-                " application_version, manifest_path, total_bytes, error_code"
-                " FROM backup_run ORDER BY started_at_utc DESC LIMIT ?",
-                (max(1, min(limit, 500)),),
-            ).fetchall()
-        finally:
-            conn.close()
+    @staticmethod
+    def query_backup_runs(
+        conn: sqlite3.Connection,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        rows = conn.execute(
+            "SELECT backup_id, started_at_utc, completed_at_utc, status,"
+            " application_version, manifest_path, total_bytes, error_code"
+            " FROM backup_run ORDER BY started_at_utc DESC, backup_id DESC LIMIT ?",
+            (max(1, min(limit, 500)),),
+        ).fetchall()
         keys = (
             "backup_id",
             "started_at_utc",
@@ -329,6 +330,13 @@ class OperationsStore:
             "error_code",
         )
         return [dict(zip(keys, row)) for row in rows]
+
+    def list_backup_runs(self, limit: int = 50) -> list[dict]:
+        conn = self._connect()
+        try:
+            return self.query_backup_runs(conn, limit)
+        finally:
+            conn.close()
 
     # -- maintenance locks -------------------------------------------------
 
@@ -412,3 +420,86 @@ class OperationsStore:
             conn.close()
         keys = ("lock_name", "owner_id", "acquired_at_utc", "expires_at_utc", "reason")
         return [dict(zip(keys, row)) for row in rows]
+
+
+def _strip_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _check_ancestors_direct(target: Path) -> None:
+    import os
+    import stat
+
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    for item in (target, *target.parents):
+        try:
+            meta = os.lstat(str(item))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(meta.st_mode) or bool(getattr(meta, "st_file_attributes", 0) & reparse):
+            raise OSError("indirect path segment rejected")
+
+
+def read_backup_history_readonly(
+    database: Path,
+    limit: int = 5,
+    *,
+    allowed_root: Path | None = None,
+    sidecar_suffixes: tuple[str, ...] = ("-wal", "-shm", "-journal"),
+) -> list[dict[str, object]]:
+    """Read backup run history from a sealed operations.db URI without side effects.
+
+    Returns ``[]`` when ``database`` does not exist (never creates the file).
+    Raises ``FileExistsError`` if SQLite sidecars are present, ``LookupError``
+    when the ``backup_run`` table is missing, and ``OSError``/``sqlite3.Error``
+    for unreadable snapshots or unsafe paths.
+    """
+    import os
+    import stat
+
+    bounded = max(1, min(int(limit), 50))
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    abs_db = database.absolute()
+    base_root = (allowed_root or abs_db.parent).absolute()
+    _check_ancestors_direct(base_root)
+    _check_ancestors_direct(abs_db)
+    root_real = os.path.realpath(str(base_root))
+    root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    db_real = os.path.realpath(str(abs_db))
+    if not db_real.startswith(root_prefix):
+        raise OSError("operations database escapes allowed root")
+    try:
+        meta = os.lstat(db_real)
+    except FileNotFoundError:
+        return []
+    if stat.S_ISLNK(meta.st_mode) or bool(getattr(meta, "st_file_attributes", 0) & reparse) or not stat.S_ISREG(meta.st_mode):
+        raise OSError("operations database must be a regular file")
+    for suffix in sidecar_suffixes:
+        sidecar_real = os.path.realpath(db_real + suffix)
+        if not sidecar_real.startswith(root_prefix):
+            raise OSError("operations sidecar escapes allowed root")
+        try:
+            os.lstat(sidecar_real)
+        except FileNotFoundError:
+            continue
+        raise FileExistsError(f"snapshot has SQLite sidecar {suffix}")
+    clean_db = _strip_extended_prefix(db_real)
+    if "\\?\\" in clean_db:
+        raise OSError("extended Windows path rejected")
+    clean_prefix = _strip_extended_prefix(root_prefix)
+    if not clean_db.startswith(clean_prefix):
+        raise OSError("operations database escapes allowed root")
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='backup_run'"
+        ).fetchone()
+        if found is None:
+            raise LookupError("backup_run table unavailable")
+        return OperationsStore.query_backup_runs(conn, bounded)
+    finally:
+        conn.close()

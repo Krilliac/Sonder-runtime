@@ -628,7 +628,7 @@ def _find_sonder_inference_gateway(graph: object) -> object | None:
                 for key, value in providers.items():
                     if key != "sonder_inference":
                         queue.append(value)
-        for attr in ("primary", "_primary", "fallback", "_fallback", "_gateway", "gateway"):
+        for attr in ("inner", "primary", "_primary", "fallback", "_fallback", "_gateway", "gateway"):
             nested = getattr(cand, attr, None)
             if nested is not None:
                 queue.append(nested)
@@ -685,10 +685,14 @@ def endpoint_is_loopback(provider: str, graph: object) -> bool:
     bindings = getattr(graph, "provider_bindings", None)
     if bindings is not None and provider not in bindings.bound_providers:
         return False  # no gateway is bound for this provider
+    from .fleet_admission import PressureGateway
+
     seen: set[int] = set()
     while gateway is not None and id(gateway) not in seen:
         seen.add(id(gateway))
-        if isinstance(gateway, ProviderDispatchGateway):
+        if isinstance(gateway, PressureGateway):
+            gateway = gateway.inner
+        elif isinstance(gateway, ProviderDispatchGateway):
             gateway = gateway._providers.get(provider)
         elif isinstance(gateway, PreSendFallbackGateway):
             gateway = gateway.primary
@@ -897,9 +901,14 @@ def _provider_display_url(gateway: object, provider: str) -> str:
     from .provider_dispatch.gateway import ProviderDispatchGateway
 
     try:
+        from .fleet_admission import PressureGateway
+
         seen: set[int] = set()
         while id(gateway) not in seen:
             seen.add(id(gateway))
+            if isinstance(gateway, PressureGateway):
+                gateway = gateway.inner
+                continue
             if isinstance(gateway, ProviderDispatchGateway):
                 gateway = gateway._providers.get(provider)
                 continue

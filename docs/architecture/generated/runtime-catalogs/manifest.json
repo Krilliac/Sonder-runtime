@@ -1,13 +1,13 @@
 {
-  "artifact_digest": "233f32a1c7bc43b5e78519b013d28c7be3e39680d5959453fa3c284a42f64843",
-  "catalog_digest": "c7949795950eea98c1fc75d41df8bfcbf1cee41043fd84eb5d364b177a147685",
+  "artifact_digest": "14856290d256dd2edbf5e063da51091f2f11718affa0030a643dc0820f9bc955",
+  "catalog_digest": "ea3819d974e69736605cdf187e1272e67d51fbbea9db2c7520470a056b21704d",
   "files": {
-    "cli.json": "7f31d11524a3f8536b133eeb428c43b66da910f231b409d1852344c5c97dc41d",
-    "client.json": "8ba0a247ca1c1914e952c111e63437e582e7987cd2eb4173c5c1e022687ca074",
-    "conformance.json": "849f6a71fe7ee56332d81976d13acf95a0bfc5341b32e7ed5b4d896933254b9d",
-    "mcp.json": "24bef02dd070420eb66961298cdb2868c6730e0e1a21d8af5469a787c446d8f5",
-    "openai.json": "9a98297803e55b7815616be0ea3c6ec665e0f3090a9bedd97fc7b0c5410c1df2",
-    "permissions.json": "591f1deebf7e3816dc14fbfd5c066a229882804fd169ad23b9b0a44e4fae10fd"
+    "cli.json": "5ce00f25da50bfe1556bd381144a68b9e23a55afc4d7842e799ab7f695ed3600",
+    "client.json": "9054623617d2bcd5a7df88a324c40c567b332c1447489c428f44b81476478870",
+    "conformance.json": "223f563dbf7e472267c261521f5c50f51715f8425dd551b6717f1893e8eb7e13",
+    "mcp.json": "c845ef0e6e70bda58879a43c6b10f518b14c7b22336a7b831b997887ac19f6a3",
+    "openai.json": "04e57cbca5a06fcfc345a477bcba6f098199b425aebb3ff166714428e41bd282",
+    "permissions.json": "0ce1237450f1af9e9c5c9db3541bcde7b04ab7e572276f85be7b3a63b26e3b2f"
   },
   "schema": "sonder-runtime-catalog-manifest-v1"
 }

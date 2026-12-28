@@ -29,6 +29,13 @@ def setup_function():
     master_orchestrator.reset_for_tests()
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_hardware_probes(monkeypatch):
+    """Keep unit tests off live nvidia-smi and :11437/v1/models unless explicitly tested."""
+    monkeypatch.setattr(master_orchestrator, "gpu_memory_bytes", lambda: (0, 0))
+    monkeypatch.setattr(master_orchestrator, "fleet_model_bytes", lambda: 0)
+
+
 def test_evidence_gate_rejects_repo_inspection_when_tools_unavailable():
     task = "Repository: C:\\example\\repo. Review current uncommitted files using local file-reading tools."
 
@@ -311,6 +318,7 @@ def test_delegated_fanin_with_no_validated_child_refuses_synthesis(monkeypatch):
 
 def test_delegated_failed_worker_is_omitted_from_synthesis_as_before(monkeypatch):
     """A failed child publishes no output; the audit prompt matches pre-barrier behaviour."""
+    _fake_hardware(monkeypatch)
     original = master_orchestrator._run_worker
     prompts = []
     calls = []
@@ -502,6 +510,7 @@ def test_repository_fleet_propagates_exact_project_and_scopes_aggregation(
 
 
 def test_repository_aggregation_header_lists_only_accepted_children(monkeypatch, tmp_path):
+    _fake_hardware(monkeypatch)
     monkeypatch.setattr(master_orchestrator, "parallel_worker_slots", lambda count: 1)
     calls = []
     monkeypatch.setattr(
@@ -730,6 +739,7 @@ def test_fleet_keywords_request_hardware_fanout():
 
 
 def test_run_delegated_agent_cap_is_configurable(monkeypatch):
+    _fake_hardware(monkeypatch)
     monkeypatch.setenv("SONDER_MAX_AGENTS", "24")
 
     result = master_orchestrator.run_delegated(
@@ -1477,3 +1487,49 @@ def test_dispatch_lanes_runs_workers_at_depth_1_with_copied_context():
         marker.reset(token)
 
     assert observed == [(1, False, "parent-scope-val")]
+
+
+def test_target_delegated_tests_are_hermetic_against_live_inference_and_nvidia_smi(
+    monkeypatch, tmp_path,
+):
+    external_probes: list[tuple[str, object]] = []
+    monkeypatch.delitem(master_orchestrator.__dict__, "_GPU_MEM_CACHE", raising=False)
+    monkeypatch.delitem(master_orchestrator.__dict__, "_FLEET_MODEL_CACHE", raising=False)
+
+    orig_urlopen = master_orchestrator.urllib.request.urlopen
+    orig_run = master_orchestrator.subprocess.run
+
+    def spy_urlopen(url, *args, **kwargs):
+        external_probes.append(("urlopen", str(url)))
+        raise OSError("hermetic test blocked urlopen")
+
+    def spy_subprocess_run(argv, *args, **kwargs):
+        if argv and "nvidia-smi" in str(argv[0]).lower():
+            external_probes.append(("nvidia-smi", list(argv)))
+            raise OSError("hermetic test blocked nvidia-smi")
+        return orig_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(master_orchestrator.urllib.request, "urlopen", spy_urlopen)
+    monkeypatch.setattr(master_orchestrator.subprocess, "run", spy_subprocess_run)
+
+    with monkeypatch.context() as mp1:
+        master_orchestrator.reset_for_tests()
+        test_delegated_failed_worker_is_omitted_from_synthesis_as_before(mp1)
+    monkeypatch.delitem(master_orchestrator.__dict__, "_GPU_MEM_CACHE", raising=False)
+    monkeypatch.delitem(master_orchestrator.__dict__, "_FLEET_MODEL_CACHE", raising=False)
+
+    repo_dir = tmp_path / "repo_agg"
+    repo_dir.mkdir()
+    with monkeypatch.context() as mp2:
+        master_orchestrator.reset_for_tests()
+        test_repository_aggregation_header_lists_only_accepted_children(mp2, repo_dir)
+    monkeypatch.delitem(master_orchestrator.__dict__, "_GPU_MEM_CACHE", raising=False)
+    monkeypatch.delitem(master_orchestrator.__dict__, "_FLEET_MODEL_CACHE", raising=False)
+
+    with monkeypatch.context() as mp3:
+        master_orchestrator.reset_for_tests()
+        test_run_delegated_agent_cap_is_configurable(mp3)
+
+    assert orig_urlopen is not None
+    assert external_probes == []
+

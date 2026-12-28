@@ -14,6 +14,7 @@ import threading
 import time
 
 import sonder_runtime.adapters.process_liveness as process_liveness
+from sonder_runtime.domain.chat_tools import is_non_distillable_raw_tool_or_fallback_reply
 from sonder_runtime.domain.memory import rules as memory_rules
 from sonder_runtime.adapters.persistence.sqlite.outbox import OUTBOX_DDL
 from sonder_runtime.adapters.persistence.sqlite.memory_replication import (
@@ -1500,10 +1501,10 @@ def record_outcome_and_claim_lesson_distillation(
 
     try:
         conn.execute("BEGIN IMMEDIATE")
-        interaction_exists = conn.execute(
-            "SELECT 1 FROM interactions WHERE id=?", (interaction_id,),
+        interaction_row = conn.execute(
+            "SELECT response FROM interactions WHERE id=?", (interaction_id,),
         ).fetchone()
-        if interaction_exists is None:
+        if interaction_row is None:
             conn.commit()
             return _outcome_distillation_result(
                 None, outcome_inserted=False, usage_rows_updated=0,
@@ -1528,7 +1529,9 @@ def record_outcome_and_claim_lesson_distillation(
             ).fetchone()[0] - usage_rows_updated
 
         claimed = False
-        if claim_distillation:
+        if claim_distillation and not is_non_distillable_raw_tool_or_fallback_reply(
+            interaction_row["response"],
+        ):
             has_good, has_contradiction = _distillation_evidence(
                 conn, interaction_id,
             )

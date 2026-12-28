@@ -58,10 +58,13 @@ RECONNECT_ROUTE = "/v1/client/reconnect"
 
 
 class _HostAuthorization:
-    """Only this host may create its stream; it never reconnects as a client."""
+    """Only this host may create or close its stream; it never reconnects as a client."""
 
     def authorize(self, operation: str, client_id: str) -> bool:
-        return operation == "protocol.stream.create" and client_id == HOST_CLIENT_ID
+        return (
+            operation in ("protocol.stream.create", "protocol.stream.close")
+            and client_id == HOST_CLIENT_ID
+        )
 
 
 class _RequestAuthorization:
@@ -152,6 +155,25 @@ class ClientProtocolHost:
             self._last = state
             return True
 
+    def close(self, *, client_id: str | None = None, reason: str = "closed") -> dict[str, object]:
+        """Close this host's control stream and remove it from reconnect eligibility (Rank #15)."""
+        principal = HOST_CLIENT_ID if client_id is None else client_id
+        with self._lock:
+            try:
+                self._publisher.close_stream(self._stream_id, client_id=principal, reason=reason)
+            except ValueError:
+                return {
+                    "closed": False,
+                    "status": "already_closed",
+                    "stream_id": self._stream_id,
+                }
+            self._last = None
+            return {
+                "closed": True,
+                "status": "closed",
+                "stream_id": self._stream_id,
+            }
+
     def reconnect(self, body: Any, *, authenticated: bool) -> dict[str, Any]:
         """Decode, authorize and plan one reconnect; return the wire response.
 
@@ -190,9 +212,20 @@ class ClientProtocolHostSlot:
         with self._lock:
             host = self._host
             if host is None or host.protocol is not protocol:
+                if host is not None:
+                    host.close(reason="replaced")
                 host = ClientProtocolHost(protocol, control_state=self._control_state)
                 self._host = host
             return host
+
+    def close_current(self, *, reason: str = "disconnect") -> dict[str, object] | None:
+        """Close and clear the currently bound host stream, if any."""
+        with self._lock:
+            host = self._host
+            self._host = None
+        if host is None:
+            return None
+        return host.close(reason=reason)
 
 
 def observe_control_state(host_provider: Callable[[], Any], log: logging.Logger) -> None:

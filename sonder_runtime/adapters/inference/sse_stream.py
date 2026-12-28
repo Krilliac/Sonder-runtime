@@ -302,11 +302,17 @@ def _extract_normalized_usage(document: Mapping[str, object]) -> dict[str, objec
     prompt = _valid_token_count(usage.get("prompt_tokens"))
     if prompt is None:
         prompt = _valid_token_count(usage.get("input_tokens"))
-    timing_prompt = _valid_token_count(timings.get("prompt_n"))
-    if (prompt is None or prompt == 0) and timing_prompt is not None and (
-        prompt is None or timing_prompt > 0
-    ):
-        prompt = timing_prompt
+    if prompt is None:
+        timing_total = _valid_token_count(timings.get("prompt_total_n"))
+        if timing_total is not None:
+            prompt = timing_total
+        else:
+            timing_prompt = _valid_token_count(timings.get("prompt_n"))
+            timing_cache = _valid_token_count(timings.get("cache_n"))
+            if timing_prompt is not None and timing_cache is not None:
+                prompt = min(_MAX_TOKEN_COUNT, timing_prompt + timing_cache)
+            elif timing_prompt is not None:
+                prompt = timing_prompt
 
     completion = _valid_token_count(usage.get("completion_tokens"))
     if completion is None:
@@ -736,7 +742,12 @@ def consume_event_stream(
         if name == "data":
             data_lines.append(value[1:] if value.startswith(" ") else value)
     if data_lines and not aggregate.done:
-        aggregate.event("\n".join(data_lines), error_fields)
+        trailing = "\n".join(data_lines)
+        if trailing.strip() == "[DONE]":
+            # Seam 8: an unterminated [DONE] lacking a trailing blank-line SSE
+            # frame boundary must NOT declare stream completion.
+            raise DependencyUnavailable("%s stream ended with unterminated [DONE]" % label)
+        aggregate.event(trailing, error_fields)
     if not aggregate.done:
         raise DependencyUnavailable("%s stream ended before [DONE]" % label)
     document = aggregate.document()

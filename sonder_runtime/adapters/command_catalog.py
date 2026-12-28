@@ -182,6 +182,12 @@ _CATEGORY_BY_TOOL = {
     "tool_help": "agents",
     "claim_check": "dev",
     "cloud_models_status": "system",
+    "acceleration_status": "system",
+    "prediction_reprompt_status": "system",
+    "inspect_kv_prefix_hint": "system",
+    "plan_w2_repack_tier": "system",
+    "next_prompt": "system",
+    "reprompt_watch": "system",
     "code_infill": "dev",
     "file_check": "dev",
     "sonder": "chat",
@@ -468,6 +474,13 @@ _READ_ONLY = frozenset({
     # Reads the cloud model refresh state files and model lists only; no
     # network, no writes (bootstrap/cloud_models_agent_tools.py).
     "cloud_models_status",
+    "acceleration_status",
+    "prediction_reprompt_status",
+    "inspect_kv_prefix_hint",
+    "plan_w2_repack_tier",
+    # Predicts redacted next follow-up prompts from recent context without
+    # mutating stored transitions (bootstrap/next_prompt_agent_tools.py).
+    "next_prompt",
     "computer_use_status",
     "task_list", "task_show", "checklist_show", "admin_status",
     "admin_whoami", "autopilot_status", "calibration_status", "learn_tiers",
@@ -580,6 +593,16 @@ _UNREGISTERED_BRANCH_WORK = {
     "/selfmodify": "selfmod",
     "/mcp": "mcp",
     "/convergence": "mcp",
+    "/providers": "providers",
+    "/agents": "agents_mailbox_mutate",
+    "/memorycandidates": "memory_candidates_preview",
+    "/promotions": "promotions_preview",
+    "/next": "next_prompt_mutate",
+    "/reprompt": "reprompt_mutate",
+    "/watch": "watch_mutate",
+    "/hooks": "hooks_mutate",
+    "/prewarm": "prewarm_status",
+    "/prediction": "prediction_status",
     "/goal": "goal",
     "/goals": "goal",
     # The persistent autonomy command is native (its lifecycle calls are not
@@ -1207,7 +1230,12 @@ def _with_unregistered_work(mapped: dict) -> dict:
 # work that fronts no registered tool is graded in
 # ``permission_modes.READ_BRANCH_WORK`` and pinned by a drift test.
 
-READ_STAND_INS = frozenset({"selfmod_status", "goal_status", "training_status"})
+READ_STAND_INS = frozenset({
+    "selfmod_status", "goal_status", "training_status",
+    "memory_candidates_preview", "promotions_preview",
+    "next_prompt_status", "reprompt_status", "watch_status",
+    "hooks_read", "prewarm_status", "prediction_status",
+})
 
 _STATUS_FORMS = ("", "status", "list", "show")
 # ``server._selfmod_command`` treats the bare form as ``status`` and these
@@ -1220,7 +1248,7 @@ _SELFMOD_READ_ACTIONS = frozenset({
 # ``server._mcp_command`` treats the bare form as ``status``, reads for these
 # and reloads for ``refresh``; the registered ``mcp_runtime_status`` tool
 # renders the same report.
-_MCP_READ_ACTIONS = frozenset({"", "status", "show", "audit", "list", "help", "?"})
+_MCP_READ_ACTIONS = frozenset({"", "status", "show", "audit", "list", "external", "help", "?"})
 # ``server._goal_command`` treats the bare form as ``show``; ``set``/``note``/
 # ``done``/``abandon``/``refresh``/``adopt``/``decline`` mutate, and these
 # only read (``help``/``?`` fall through to its static usage text).
@@ -1297,6 +1325,24 @@ def narrow_branch_tools(cmd, argument, tools):
         return union
     if command in ("/mcp", "/convergence") and action in _MCP_READ_ACTIONS:
         return ("mcp_runtime_status",)
+    if command == "/agents" and action in ("", "status", "list", "discover", "help", "?"):
+        return ("master_status",)
+    if command == "/memorycandidates":
+        return ("memory_candidates_preview",)
+    if command == "/promotions":
+        return ("promotions_preview",)
+    if command == "/next" and action in ("", "list", "json", "preview", "help", "?"):
+        return ("next_prompt_status",)
+    if command == "/reprompt" and action in ("", "status", "json", "help", "?"):
+        return ("reprompt_status",)
+    if command == "/watch" and action in ("", "status", "json", "help", "?"):
+        return ("watch_status",)
+    if command == "/hooks" and action in ("", "list", "explain", "status", "help", "?"):
+        return ("hooks_read",)
+    if command == "/prewarm":
+        return ("prewarm_status",)
+    if command == "/prediction":
+        return ("prediction_status",)
     if command in ("/goal", "/goals") and action in _GOAL_READ_ACTIONS:
         return ("goal_status",)
     if command in ("/training", "/weighttraining") and action in _TRAINING_READ_ACTIONS:
@@ -1751,16 +1797,20 @@ def _native_risk(group, tool, hit, server, tools_by_name) -> str:
     # would recurse into this catalog) so ``/build`` is published as the
     # ``execution`` its ``build_job`` member is graded at the gate. A member
     # the table does not know is published as ``dangerous``, never blank.
+    declared_work = getattr(
+        importlib.import_module("permission_modes"), "NATIVE_MCP_WORK", {},
+    )
     native_typed = {
         member for name in group for member in _NATIVE_TYPED_BRANCH_WORK.get(name, ())
     }
     if native_typed:
-        declared_work = getattr(
-            importlib.import_module("permission_modes"), "NATIVE_MCP_WORK", {},
-        )
         graded.extend(
             declared_work.get(name, "dangerous") for name in sorted(native_typed & reached)
         )
+    graded.extend(
+        declared_work[name] for name in sorted(reached - disarmed - native_typed)
+        if name not in tools_by_name and name in declared_work
+    )
     # A stand-in for work that fronts no registered tool but that the gate
     # classes as starting a host process (``/crash`` -> ``crash_digest``,
     # ``/profile`` -> ``profile_capture_digest``) is published as the
@@ -2096,7 +2146,9 @@ def near_misses(text: str, limit: int = 5) -> list:
     if limit <= 0:
         return []
     wanted = str(text or "").strip().lower().lstrip("/")
-    if len(wanted) < _NEAR_MISS_MIN_LEN:
+    if not wanted or len(wanted) < _NEAR_MISS_MIN_LEN or len(wanted) > 48:
+        return []
+    if not wanted.isascii():
         return []
     try:
         commands = catalog()
@@ -2113,9 +2165,26 @@ def near_misses(text: str, limit: int = 5) -> list:
     for key in groups:
         canonical.setdefault(key.lower(), key)
 
+    if wanted in canonical:
+        return [canonical[wanted]][:limit]
+
+    # Bound candidate set before difflib scoring (<= 96 stems, deterministic order).
+    first_char = wanted[0]
+    pool = sorted(
+        stem for stem in canonical
+        if abs(len(stem) - len(wanted)) <= 4
+        and (
+            stem.startswith(first_char)
+            or wanted[:2] in stem
+            or (len(wanted) >= 3 and wanted[1:] in stem)
+        )
+    )[:96]
+    if not pool:
+        pool = sorted(canonical)[:96]
+
     ordered: list[str] = []
     for stem in difflib.get_close_matches(
-        wanted, list(canonical), n=limit * 3, cutoff=_NEAR_MISS_CUTOFF,
+        wanted, pool, n=limit * 3, cutoff=_NEAR_MISS_CUTOFF,
     ):
         suggestion = canonical[stem]
         if suggestion not in ordered:
@@ -2221,6 +2290,16 @@ _CORE_HELP = (
     ("/pass  /fail", "rate the last answer (teaches Sonder)", ""),
     ("/exit", "quit (or Ctrl-D)", ""),
 )
+
+
+def bare_noarg_is_safe_read(name: str) -> bool:
+    """True when bare ``name`` (no args) narrows to safe/ask read stand-ins."""
+    sentinel = "__unrecognised_union_member__"
+    narrowed = narrow_branch_tools(name, "", (sentinel,))
+    if not narrowed or sentinel in narrowed:
+        return False
+    pm = importlib.import_module("permission_modes")
+    return all(pm.risk_of(t) in ("safe", "ask") for t in narrowed)
 
 
 def _bare_risk(name: str) -> str:

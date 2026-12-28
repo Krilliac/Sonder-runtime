@@ -1139,9 +1139,19 @@ def _score(entry, present, content_set, tokens=()):
     return None
 
 
+def _bare_noarg_is_safe_read(command) -> bool:
+    """True when bare ``command.name`` (no args) narrows to safe/ask read stand-ins."""
+    if any(p.required for p in command.params):
+        return False
+    try:
+        return bool(command_catalog.bare_noarg_is_safe_read(command.name))
+    except Exception:
+        return False
+
+
 def _single_word_readable(command):
     """Whether a one-word command can safely be inferred from a read request."""
-    if command.risk not in ("safe", "ask"):
+    if command.risk not in ("safe", "ask") and not _bare_noarg_is_safe_read(command):
         return False
     if command.name.lstrip("/") in {"clear", "exit", "new", "resume", "strict", "trace"}:
         return False
@@ -1331,7 +1341,13 @@ def _catalog_match(value, trace=None):
         # loose match; the turn has to name them.
         _note(trace, "risky-not-named", command=command.name)
         return None
-    if command.risk in _RISKY and lead in _READ_VERBS:
+    bare_safe = (
+        stage == 2
+        and len(matched) == 1
+        and not any(p.required for p in command.params)
+        and _bare_noarg_is_safe_read(command)
+    )
+    if command.risk in _RISKY and lead in _READ_VERBS and not bare_safe:
         # Asked to be shown something, but the named command would change it.
         _note(trace, "read-verb-on-mutation", command=command.name)
         return None

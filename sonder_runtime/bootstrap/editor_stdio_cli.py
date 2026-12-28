@@ -154,6 +154,8 @@ def build_editor_handler(
                 "glob": payload.get("glob", "*"),
                 "language": payload.get("language", ""),
             }
+            if "changed_file" in payload:
+                args["changed_file"] = payload["changed_file"]
             if "max_files" in payload:
                 args["max_files"] = payload["max_files"]
             if "max_symbols" in payload:

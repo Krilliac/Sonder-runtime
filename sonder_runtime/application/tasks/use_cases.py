@@ -9,7 +9,10 @@ a separate schema/transaction migration, not a side effect of extraction.
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Protocol
 
 from ...domain.common.errors import InvalidInput, NotFound
 from ...domain.task_ledger import TaskLedger, build_task_ledger
@@ -98,12 +101,91 @@ class ChecklistView:
         }
 
 
+class LedgerRevisionPort(Protocol):
+    """Monotone committed revision notification port for task ledger mutations."""
+
+    def on_ledger_revision(
+        self,
+        *,
+        account_scope: str | None,
+        goal_id: str,
+        revision: int,
+        ledger: TaskLedger,
+    ) -> None: ...
+
+
+_DEFAULT_OBS_EMITTER_LOCK = threading.Lock()
+_DEFAULT_OBS_EMITTER: Callable[[Mapping[str, object]], object] | None = None
+
+
+def set_default_task_schedule_emitter(
+    emitter: Callable[[Mapping[str, object]], object] | None,
+) -> None:
+    """Register or clear the optional process-wide task schedule summary emitter."""
+    global _DEFAULT_OBS_EMITTER
+    with _DEFAULT_OBS_EMITTER_LOCK:
+        _DEFAULT_OBS_EMITTER = emitter
+
+
+def get_default_task_schedule_emitter() -> Callable[[Mapping[str, object]], object] | None:
+    """Return the registered task schedule summary emitter, if any."""
+    with _DEFAULT_OBS_EMITTER_LOCK:
+        return _DEFAULT_OBS_EMITTER
+
+
 class TaskService:
     def __init__(
-        self, repository: TaskRepository, checklist_events: ChecklistEventPort
+        self,
+        repository: TaskRepository,
+        checklist_events: ChecklistEventPort,
+        *,
+        revision_port: LedgerRevisionPort | None = None,
+        observatory_emit: Callable[[Mapping[str, object]], object] | None = None,
     ) -> None:
         self._repository = repository
         self._checklist_events = checklist_events
+        self._revision_port = revision_port
+        self._observatory_emit = observatory_emit
+        self._rev_lock = threading.Lock()
+        self._goal_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._revisions: dict[tuple[str, str], int] = {}
+
+    def _emit_revision(self, *, account_scope: str | None, goal_id: str) -> None:
+        if (self._revision_port is None and self._observatory_emit is None) or not goal_id:
+            return
+        key = (account_scope or "", goal_id)
+        with self._rev_lock:
+            goal_locks = getattr(self, "_goal_locks", None)
+            if goal_locks is None:
+                goal_locks = {}
+                self._goal_locks = goal_locks
+            goal_lock = goal_locks.get(key)
+            if goal_lock is None:
+                goal_lock = threading.Lock()
+                goal_locks[key] = goal_lock
+        with goal_lock:
+            with self._rev_lock:
+                rev = self._revisions.get(key, 0) + 1
+                self._revisions[key] = rev
+            try:
+                ledger = self.task_ledger(goal_id, account_scope=account_scope)
+            except (NotFound, InvalidInput):
+                return
+            obs_error: Exception | None = None
+            if self._observatory_emit is not None:
+                try:
+                    self._observatory_emit(ledger.schedule_summary_v1())
+                except Exception as exc:
+                    obs_error = exc
+            if self._revision_port is not None:
+                self._revision_port.on_ledger_revision(
+                    account_scope=account_scope,
+                    goal_id=goal_id,
+                    revision=rev,
+                    ledger=ledger,
+                )
+            if obs_error is not None:
+                raise obs_error
 
     @staticmethod
     def _scope_kwargs(account_scope: str | None) -> dict:
@@ -111,9 +193,12 @@ class TaskService:
         return {"account_scope": account_scope} if account_scope is not None else {}
 
     def create_task(self, *, account_scope: str | None = None, **fields) -> TaskView:
-        return TaskView.from_raw(
+        view = TaskView.from_raw(
             self._repository.create(**fields, **self._scope_kwargs(account_scope))
         )
+        if view.parent_id:
+            self._emit_revision(account_scope=account_scope, goal_id=view.parent_id)
+        return view
 
     def list_tasks(self, *, account_scope: str | None = None, **filters) -> tuple[TaskView, ...]:
         return tuple(TaskView.from_raw(row) for row in self._repository.list(
@@ -129,9 +214,12 @@ class TaskService:
     def update_task(
         self, task_id: str, *, account_scope: str | None = None, **changes
     ) -> TaskView:
-        return TaskView.from_raw(self._repository.update(
+        view = TaskView.from_raw(self._repository.update(
             task_id, **changes, **self._scope_kwargs(account_scope)
         ))
+        if view.parent_id:
+            self._emit_revision(account_scope=account_scope, goal_id=view.parent_id)
+        return view
 
     def show_task(
         self, task_id: str, *, include_events: bool = True,
@@ -176,6 +264,7 @@ class TaskService:
                 priority=priority, project=project, owner=owner,
                 parent_id=parent["id"], **scope,
             )
+        self._emit_revision(account_scope=account_scope, goal_id=parent["id"])
         return self.checklist(parent["id"], **scope)
 
     def update_checklist(
@@ -206,24 +295,39 @@ class TaskService:
         self._repository.update(
             data.id, status=parent_status, note="checklist %s" % data.summary, **scope
         )
+        self._emit_revision(account_scope=account_scope, goal_id=data.id)
         return self.checklist(checklist_id, **scope)
 
     def delete_task(self, task_id: str, *, account_scope: str | None = None) -> dict:
-        return self._repository.delete(task_id, **self._scope_kwargs(account_scope))
+        scope = self._scope_kwargs(account_scope)
+        existing = self._repository.get(task_id, **scope)
+        parent_id = str(existing.get("parent_id", "")) if isinstance(existing, dict) else ""
+        result = self._repository.delete(task_id, **scope)
+        if parent_id:
+            self._emit_revision(account_scope=account_scope, goal_id=parent_id)
+        return result
 
     def add_dependency(
         self, task_id: str, depends_on: str, *, account_scope: str | None = None
     ) -> dict:
-        return self._repository.add_dependency(
+        result = self._repository.add_dependency(
             task_id, depends_on, **self._scope_kwargs(account_scope)
         )
+        raw = self._repository.get(task_id, **self._scope_kwargs(account_scope))
+        if isinstance(raw, dict) and raw.get("parent_id"):
+            self._emit_revision(account_scope=account_scope, goal_id=str(raw["parent_id"]))
+        return result
 
     def remove_dependency(
         self, task_id: str, depends_on: str, *, account_scope: str | None = None
     ) -> dict:
-        return self._repository.remove_dependency(
+        result = self._repository.remove_dependency(
             task_id, depends_on, **self._scope_kwargs(account_scope)
         )
+        raw = self._repository.get(task_id, **self._scope_kwargs(account_scope))
+        if isinstance(raw, dict) and raw.get("parent_id"):
+            self._emit_revision(account_scope=account_scope, goal_id=str(raw["parent_id"]))
+        return result
 
     def task_dependencies(
         self, task_id: str, *, account_scope: str | None = None
@@ -261,6 +365,79 @@ class TaskService:
         return build_task_ledger(
             goal["id"], tasks, dependencies,
             replan_count=replan_count, last_replan_reason=last_replan_reason,
+        )
+
+    def task_ledger_snapshot(
+        self, goal_id: str, *, max_fanout: int = 8,
+        account_scope: str | None = None,
+        replan_count: int = 0, last_replan_reason: str | None = None,
+        observatory_emit: Callable[[Mapping[str, object]], object] | None = None,
+        include_critical_path: bool = False,
+        project: str = "default",
+        revision: int = 0,
+    ) -> dict[str, object]:
+        """Return a digest-bound ledger payload with dependency schedule details."""
+        ledger = self.task_ledger(
+            goal_id, account_scope=account_scope,
+            replan_count=replan_count, last_replan_reason=last_replan_reason,
+        )
+        schedule = ledger.schedule_projection(max_fanout=max_fanout)
+        summary = ledger.schedule_summary_v1(max_fanout=max_fanout)
+        emitter = observatory_emit if observatory_emit is not None else self._observatory_emit
+        if emitter is not None:
+            emitter(summary)
+        payload: dict[str, object] = {
+            "ledger": ledger.to_dict(),
+            "digest": ledger.digest(),
+            "ready_items": schedule["ready_items"],
+            "blocked_dependencies": schedule["blocked_dependencies"],
+            "dependency_batches": schedule["dependency_batches"],
+            "max_fanout": schedule["max_fanout"],
+            "schedule_summary": summary,
+        }
+        if include_critical_path:
+            payload["critical_path"] = self.task_ledger_critical_path(
+                goal_id,
+                account_scope=account_scope,
+                project=project,
+                revision=revision,
+                max_fanout=max_fanout,
+                replan_count=replan_count,
+                last_replan_reason=last_replan_reason,
+                ledger=ledger,
+            )
+        return payload
+
+    def task_ledger_critical_path(
+        self,
+        goal_id: str,
+        *,
+        account_scope: str | None = None,
+        project: str = "default",
+        revision: int = 0,
+        max_fanout: int = 8,
+        replan_count: int = 0,
+        last_replan_reason: str | None = None,
+        ledger: TaskLedger | None = None,
+    ) -> dict[str, object]:
+        """Return an additive critical-path ranked view bound to ``(account, project, goal)``."""
+        resolved_ledger = (
+            ledger
+            if ledger is not None
+            else self.task_ledger(
+                goal_id,
+                account_scope=account_scope,
+                replan_count=replan_count,
+                last_replan_reason=last_replan_reason,
+            )
+        )
+        account = str(account_scope or "local").strip() or "local"
+        proj = str(project or "default").strip() or "default"
+        return resolved_ledger.critical_path_projection(
+            account=account,
+            project=proj,
+            revision=revision,
+            max_fanout=max_fanout,
         )
 
     def plan_tasks(

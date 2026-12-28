@@ -43,13 +43,15 @@ _SAFE_ACTIONS = frozenset({DrainAction.RESUME, DrainAction.DELIVER, DrainAction.
 
 def _fingerprint(result: ReconciliationResult) -> str:
     item = result.observation
-    payload = {
+    payload: dict[str, Any] = {
         "record_id": item.record_id,
         "kind": item.kind.value,
         "status": item.status,
         "classification": result.classification.value,
         "action": result.action.value,
     }
+    if item.revision is not None:
+        payload["revision"] = item.revision
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

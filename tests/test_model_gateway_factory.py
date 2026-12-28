@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from sonder_runtime.adapters.fleet_admission import PressureGateway
 from sonder_runtime.adapters.model_gateway_factory import build_model_gateway
 from sonder_runtime.adapters.inference.openai_compat_gateway import OpenAICompatibleGateway
 from sonder_runtime.adapters.provider_dispatch.gateway import ProviderDispatchGateway
@@ -56,10 +57,10 @@ def test_application_graph_uses_packaged_selector(monkeypatch, tmp_path):
     monkeypatch.setenv("SONDER_MODEL_BACKEND", "openai")
     bootstrap_app.reset_for_tests()
     try:
-        assert isinstance(
-            bootstrap_app.build_application().model_gateway,
-            OpenAICompatibleGateway,
-        )
+        gateway = bootstrap_app.build_application().model_gateway
+        assert isinstance(gateway, PressureGateway)
+        assert isinstance(gateway._inner, OpenAICompatibleGateway)
+        assert gateway.pressure_counts() == {"total": 0, "admitted": 0, "shed": 0}
     finally:
         bootstrap_app.reset_for_tests()
 
@@ -152,7 +153,8 @@ def test_application_graph_composes_mixed_provider_bindings(monkeypatch, tmp_pat
     bootstrap_app.reset_for_tests()
     try:
         application = bootstrap_app.build_application()
-        assert isinstance(application.model_gateway, ProviderDispatchGateway)
+        assert isinstance(application.model_gateway, PressureGateway)
+        assert isinstance(application.model_gateway._inner, ProviderDispatchGateway)
         assert application.provider_bindings.tier_providers["fast"] == "openai_compatible"
         assert application.provider_bindings.tier_providers["code"] == "sonder_inference"
     finally:

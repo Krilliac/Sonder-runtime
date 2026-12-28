@@ -550,6 +550,12 @@ def format_snapshot(
             capacity_data.get("worker_slots", 0),
             capacity_data.get("source", "auto"),
         ))
+    pressure_data = data.get("pressure")
+    if isinstance(pressure_data, dict):
+        ewma = pressure_data.get("ewma")
+        band = pressure_data.get("band", "unknown")
+        ewma_label = f"{ewma:.3f}" if isinstance(ewma, (int, float)) and not isinstance(ewma, bool) else "unknown"
+        lines.append(f"  pressure: {band} (ewma={ewma_label})")
     agents = data.get("agents") or []
     if not agents:
         lines.append("  agents: none yet")

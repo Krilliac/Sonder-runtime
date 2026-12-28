@@ -13,7 +13,7 @@ from .traits import ToolTraits, TriState, traits_from_effects
 # Existing host-owned read contracts in server.REPOSITORY_READ_ONLY_TOOLS,
 # command_catalog._READ_ONLY, typed_tools and permission_modes native grades.
 READ_ONLY_TOOLS = frozenset({
-    "tool_help", "file_check", "claim_check", "cloud_models_status",
+    "tool_help", "file_check", "claim_check", "cloud_models_status", "acceleration_status", "prediction_reprompt_status", "inspect_kv_prefix_hint", "plan_w2_repack_tier", "next_prompt",
     "file_policy", "workspace_inventory", "workspace_compare", "directory_tree",
     "file_find", "dependency_inventory", "repo_ranked_map", "repository_symbol_index",
     "log_inspect",
@@ -43,13 +43,19 @@ READ_ONLY_TOOLS = frozenset({
     "build_fix_result", "crash_triage", "profile_digest", "debug_run_result",
     "process_list", "process_memory_risk_inspect", "approximate_location_lookup",
     "compute_status", "compute_artifact_fetch", "tool_search", "reference_search",
-    "load_skill",
+    "load_skill", "generate_thinking", "final", "docs", "clock_now",
 })
 
 _ALIASES = {
     "read_file": "file_read", "write_file": "file_write", "edit_file": "file_edit",
     "make_directory": "directory_create", "run_program": "workspace_run",
     "run_script": "script_run",
+    "search": "text_search", "grep": "text_search",
+    "ripgrep": "text_search", "rg": "text_search",
+    "find_files": "file_find", "glob": "file_find", "find": "file_find",
+    "math": "math_eval", "calc": "math_eval",
+    "read_lines": "file_read_range", "view_range": "file_read_range",
+    "git_status": "repo_status", "git_diff": "repo_diff",
 }
 
 # Independent bounded filesystem reads have no shared mutable invocation state.
@@ -62,12 +68,13 @@ _PARALLEL_READS = frozenset({
     "code_graph", "diff_semantic", "citation_audit",
     "fact_cross_check", "consistency_check", "plan_fallback", "runtime_resilience_check",
     "prompt_shield", "error_diagnose", "code_audit", "data_transform", "output_digest",
+    "generate_thinking", "final", "docs", "clock_now",
 })
 _LOCAL_READS = _PARALLEL_READS | frozenset({
     "symbol_verify",
     "workspace_inventory", "environment_status", "toolchain_status", "tool_inventory",
     "hardware_profile", "file_policy", "repo_status", "repo_diff", "artifact_risk_inspect",
-    "process_list", "process_memory_risk_inspect", "cloud_models_status",
+    "process_list", "process_memory_risk_inspect", "cloud_models_status", "acceleration_status", "prediction_reprompt_status", "inspect_kv_prefix_hint", "plan_w2_repack_tier", "next_prompt",
     "load_skill",
 })
 _NETWORK = frozenset({"web_search", "web_fetch", "weather_lookup", "approximate_location_lookup"})

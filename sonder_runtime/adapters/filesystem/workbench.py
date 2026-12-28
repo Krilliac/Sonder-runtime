@@ -1067,6 +1067,14 @@ def _run_program_environment():
     in a dozen places.
     """
     environment = runtime_logging.child_environment()
+    for key in list(environment):
+        if key.upper() in {
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "IBM_JAVA_OPTIONS",
+        }:
+            environment.pop(key, None)
     environment["PYTHONIOENCODING"] = "utf-8"
     return environment
 
@@ -1108,23 +1116,25 @@ def _write_stdin(pipe, payload):
 def _abandon_child(proc, threads, tree=None):
     """Kill and reap ``proc`` and close its pipes after a failed I/O setup."""
     try:
-        _terminate_process_tree(proc, tree)
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
         try:
-            if stream is not None:
-                stream.close()
-        except (OSError, ValueError):
+            _terminate_process_tree(proc, tree)
+        except OSError:
             pass
-    for thread in threads:
-        thread.join(timeout=2)
-    if tree is not None:
-        tree.close()
+        try:
+            proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+        for thread in threads:
+            thread.join(timeout=2)
+    finally:
+        if tree is not None:
+            tree.close()
 
 
 def _terminate_process_tree(proc, tree=None):
@@ -2718,6 +2728,11 @@ def _check_program_guards(
     refusal = interp_key and _inline_code_refusal(interp_key, args, stdin, working=_working)
     if refusal:
         raise PermissionError(refusal)
+    hook_refusal = _interpreter_argv.command_hook_violation(executable, args)
+    if hook_refusal:
+        raise PermissionError(
+            "%s is disabled on workspace_run; use script_run" % hook_refusal
+        )
     if interp_key == "bun":
         bun_x_args = _bun_x_remainder(args)
         if bun_x_args is not None:
@@ -2803,60 +2818,72 @@ def _run_program(
         # code_runner lane was hardened against and this lane was not.
         env=_run_program_environment(),
     )
-    tree = (
-        process_tree.ProcessTree.owning(proc)
-        if process_tree.is_real_popen(proc) else None
-    )
-    stdout_bytes = bytearray()
-    stderr_bytes = bytearray()
-    stdout_state = {"bytes": 0}
-    stderr_state = {"bytes": 0}
-    started_threads = []
+    tree = None
     try:
-        readers = [
-            owned_runtime_thread(
-                target=_drain_pipe,
-                args=(proc.stdout, stdout_bytes, stdout_state, output_limit),
-                daemon=True,
-            ),
-            owned_runtime_thread(
-                target=_drain_pipe,
-                args=(proc.stderr, stderr_bytes, stderr_state, output_limit),
-                daemon=True,
-            ),
-        ]
-        writer = owned_runtime_thread(
-            target=_write_stdin, args=(proc.stdin, input_bytes), daemon=True,
+        tree = (
+            process_tree.ProcessTree.owning(proc)
+            if process_tree.is_real_popen(proc) else None
         )
-        for thread in (*readers, writer):
-            thread.start()
-            started_threads.append(thread)
-    except BaseException:
-        # The child is already running, detached into its own process group.
-        # If the owned-thread factory refuses a reader or the writer, nothing
-        # would ever wait on, time out, or kill it: reap it here instead.
-        _abandon_child(proc, started_threads, tree)
-        raise
-    try:
+        stdout_bytes = bytearray()
+        stderr_bytes = bytearray()
+        stdout_state = {"bytes": 0}
+        stderr_state = {"bytes": 0}
+        started_threads = []
         try:
-            _wait_leader(proc, timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        finally:
-            # Whether the leader exited or timed out, end whatever it left behind
-            # in its group/job, then reap it. A leader that will not die within
-            # the grace period is reported with returncode None, not raised.
-            _terminate_process_tree(proc, tree)
+            readers = [
+                owned_runtime_thread(
+                    target=_drain_pipe,
+                    args=(proc.stdout, stdout_bytes, stdout_state, output_limit),
+                    daemon=True,
+                ),
+                owned_runtime_thread(
+                    target=_drain_pipe,
+                    args=(proc.stderr, stderr_bytes, stderr_state, output_limit),
+                    daemon=True,
+                ),
+            ]
+            writer = owned_runtime_thread(
+                target=_write_stdin, args=(proc.stdin, input_bytes), daemon=True,
+            )
+            for thread in (*readers, writer):
+                thread.start()
+                started_threads.append(thread)
+        except BaseException:
+            # The child is already running, detached into its own process group.
+            # If the owned-thread factory refuses a reader or the writer, nothing
+            # would ever wait on, time out, or kill it: reap it here instead.
+            _abandon_child(proc, started_threads, tree)
+            raise
+        try:
             try:
-                proc.wait(timeout=10)
+                _wait_leader(proc, timeout)
             except subprocess.TimeoutExpired:
-                pass
-        writer.join(timeout=2)
-        for thread in readers:
-            thread.join(timeout=2)
-    except BaseException:
-        _abandon_child(proc, [*readers, writer], tree)
-        raise
+                timed_out = True
+            finally:
+                # Whether the leader exited or timed out, end whatever it left behind
+                # in its group/job, then reap it. A leader that will not die within
+                # the grace period is reported with returncode None, not raised.
+                _terminate_process_tree(proc, tree)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            writer.join(timeout=2)
+            for thread in readers:
+                thread.join(timeout=2)
+        except BaseException:
+            _abandon_child(proc, [*readers, writer], tree)
+            raise
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
+    finally:
+        if tree is not None:
+            tree.close()
     stdout_truncated = stdout_state["bytes"] > output_limit
     stderr_truncated = stderr_state["bytes"] > output_limit
     stdout = bytes(stdout_bytes).decode("utf-8", errors="replace")

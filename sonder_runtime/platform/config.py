@@ -20,6 +20,8 @@ network, filesystem, credential, or cloud permissions.
 """
 from __future__ import annotations
 
+import difflib
+
 import ipaddress
 import logging
 import math
@@ -1166,6 +1168,18 @@ _SECTION_TYPES = {
 }
 
 
+def _suggest_name(name: str, candidates) -> str:
+    if len(name) > 128:
+        return ""
+    pool = sorted(set(candidates))
+    if not pool or len(pool) > 256:
+        return ""
+    matches = difflib.get_close_matches(name, pool, n=3, cutoff=0.6)
+    if not matches:
+        return ""
+    return f" (did you mean: {', '.join(matches)}?)"
+
+
 def _apply_section(current, section_name: str, raw: dict, errors: list[str]):
     cls = _SECTION_TYPES[section_name]
     known = {f.name: f for f in fields(cls)}
@@ -1174,7 +1188,9 @@ def _apply_section(current, section_name: str, raw: dict, errors: list[str]):
         if key in _SECRET_TOML_KEYS:
             continue  # already reported by the secrets walk
         if key not in known:
-            errors.append(f"unknown key [{section_name}].{key}")
+            errors.append(
+                f"unknown key [{section_name}].{key}{_suggest_name(key, known)}"
+            )
             continue
         expected = type(getattr(current, key))
         if section_name == "membership" and key == "member_policies":
@@ -1241,7 +1257,9 @@ def _apply_memory_replication_section(
         if key in _SECRET_TOML_KEYS:
             continue  # The recursive secret walk already recorded the refusal.
         if key not in known:
-            errors.append(f"unknown key [memory_replication].{key}")
+            errors.append(
+                f"unknown key [memory_replication].{key}{_suggest_name(key, known)}"
+            )
 
     updates: dict[str, object] = {}
     for key in ("enabled", "receiver_enabled"):
@@ -1289,7 +1307,9 @@ def _apply_memory_replication_section(
                 where = f"[memory_replication].peers[{index}]"
                 for key in item:
                     if key not in peer_keys:
-                        errors.append(f"unknown key {where}.{key}")
+                        errors.append(
+                            f"unknown key {where}.{key}{_suggest_name(key, peer_keys)}"
+                        )
                 fields: dict[str, str] = {}
                 for key in peer_keys:
                     field_value = item.get(key, "")
@@ -1330,7 +1350,7 @@ def _apply_compute_section(
     }
     for key in raw:
         if key not in known:
-            errors.append(f"unknown key [compute].{key}")
+            errors.append(f"unknown key [compute].{key}{_suggest_name(key, known)}")
 
     capacity_values = {}
     for key in ("worker_host_id", "worker_memory_budget_bytes", "worker_max_jobs",
@@ -1377,7 +1397,9 @@ def _apply_compute_section(
             where = f"[compute].nodes[{index}]"
             for key in item:
                 if key not in node_keys:
-                    errors.append(f"unknown key {where}.{key}")
+                    errors.append(
+                        f"unknown key {where}.{key}{_suggest_name(key, node_keys)}"
+                    )
             remote_node_id = item.get("id", "")
             origin = item.get("origin", "")
             if not isinstance(remote_node_id, str):
@@ -1416,7 +1438,9 @@ def _apply_compute_section(
             where = f"[compute].jobs[{index}]"
             for key in item:
                 if key not in job_keys:
-                    errors.append(f"unknown key {where}.{key}")
+                    errors.append(
+                        f"unknown key {where}.{key}{_suggest_name(key, job_keys)}"
+                    )
             scalar: dict[str, str] = {}
             for key, default in (
                 ("id", ""),
@@ -2954,7 +2978,13 @@ def load_config(
                 else:
                     errors.append("[compute] must be a table")
             else:
-                errors.append(f"unknown top-level key {key!r}")
+                top_keys = (
+                    "schema_version", "profile", "memory_replication", "compute",
+                    *_SECTION_TYPES.keys(),
+                )
+                errors.append(
+                    f"unknown top-level key {key!r}{_suggest_name(key, top_keys)}"
+                )
 
     merged_env: dict[str, str] = {}
     if secrets_path is not None:
@@ -3103,32 +3133,52 @@ def _apply_overrides(
             continue
         section_name, key = dotted.split(".", 1)
         if section_name not in _SECTION_TYPES:
-            errors.append(f"invalid override section {section_name!r}")
+            errors.append(
+                f"invalid override section {section_name!r}"
+                f"{_suggest_name(section_name, _SECTION_TYPES)}"
+            )
             continue
         section = getattr(config, section_name)
         if not hasattr(section, key):
-            errors.append(f"invalid override key {dotted!r}")
+            valid_keys = [f.name for f in fields(_SECTION_TYPES[section_name])]
+            matches = (
+                difflib.get_close_matches(key, sorted(valid_keys), n=3, cutoff=0.6)
+                if len(key) <= 128 and len(valid_keys) <= 256
+                else []
+            )
+            hint = (
+                f" (did you mean: {', '.join(f'{section_name}.{m}' for m in matches)}?)"
+                if matches else ""
+            )
+            errors.append(f"invalid override key {dotted!r}{hint}")
             continue
         current = getattr(section, key)
+        expected_hint = "expected string"
         try:
             if isinstance(current, bool):
+                expected_hint = "expected bool (true/false/1/0/yes/no/on/off)"
                 # Explicit operator input is exact: the lenient environment
                 # reading turned any typo (``maybe``) into ``false``.
                 value: object = _override_bool(raw_value)
             elif isinstance(current, int):
+                expected_hint = "expected int"
                 value = int(raw_value)
             elif isinstance(current, float):
+                expected_hint = "expected finite float"
                 value = float(raw_value)
                 if not math.isfinite(value):
                     raise ValueError("non-finite float")
             elif isinstance(current, tuple):
+                expected_hint = "expected comma-separated list"
                 value = tuple(
                     part.strip() for part in raw_value.split(",") if part.strip()
                 )
             else:
                 value = raw_value
         except ValueError:
-            errors.append(f"override {dotted!r} has invalid value {raw_value!r}")
+            errors.append(
+                f"override {dotted!r} has invalid value {raw_value!r} ({expected_hint})"
+            )
             continue
         config = replace(
             config, **{section_name: replace(section, **{key: value})}

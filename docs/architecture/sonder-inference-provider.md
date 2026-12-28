@@ -99,6 +99,8 @@ task does not switch thinking or sampling modes between decisions.
 
 The agent controls are limited to the decision and planner/reviewer entrypoints;
 changing them does not retune chat, learning, summaries or other tier helpers.
+The HTTP `/v1/models` catalog facade exports the canonical provider identifier
+constant `SONDER_INFERENCE` (`"sonder_inference"`).
 Malformed sampling, temperature or thinking settings fail explicitly on those
 Inference entrypoints. Ollama and other providers do not read those settings.
 Use one configuration per experiment/run; a running decision generator keeps

@@ -35,6 +35,7 @@ from ..loop_steering import SteeringCommand, SteeringKind, order_commands
 from ..ports.session_repository import SessionEvent, SessionRepository
 from .durable_control import CleanupConformance, DurableLoopControl, IdempotencyStore
 from .transport_retry import RetryExecutionResult, RetryTransport, TransportRetryExecutor
+from ..lifecycle_hooks.registry import LifecycleHookRegistry
 from ..session.continuity import RetentionExecution, SessionContinuityService
 from ..session.checkpoint_privacy import RetentionCandidate
 from ..session.checkpoints import ProjectionCheckpoint
@@ -107,6 +108,7 @@ class LoopSessionLifecycleFacade:
         continuity: SessionContinuityService | None = None,
         live_sink: LiveLoopSink | None = None,
         control: DurableLoopControl | None = None,
+        hooks: LifecycleHookRegistry | None = None,
         max_turns: int = 256,
     ) -> None:
         if not callable(getattr(repository, "append", None)):
@@ -119,9 +121,15 @@ class LoopSessionLifecycleFacade:
         if not callable(getattr(self._live_sink, "publish", None)):
             raise TypeError("live_sink must provide publish")
         self._control = control or DurableLoopControl()
+        self._hooks = hooks
         self._max_turns = max_turns
         self._turns: dict[str, _TurnState] = {}
         self._lock = RLock()
+
+    def _emit_hook(self, event: str, payload: Mapping[str, Any]) -> None:
+        hooks = self._hooks
+        if hooks is not None:
+            hooks.dispatch(event, payload)
 
     def admit_turn(self, turn_id: str, *, session_id: str | SessionId | None = None) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.admit_turn: turn_id={turn_id!r}, session_id={session_id!r}")
@@ -145,14 +153,18 @@ class LoopSessionLifecycleFacade:
             turn = TurnContract(turn_id)
             self._turns[turn_id] = _TurnState(normalized_session, turn, {}, {}, node_id)
             logger.info(f"turn admitted: turn_id={turn_id!r}, session_id={normalized_session!r}")
-            return turn
+        self._emit_hook("turn.admitted", {"turn_id": turn_id, "session_id": normalized_session})
+        return turn
 
     def start_turn(self, turn_id: str) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.start_turn: turn_id={turn_id!r}")
         state = self._state(turn_id)
         with self._lock:
             state.turn = state.turn.transition(TurnState.RUNNING)
-            return state.turn
+            turn = state.turn
+            session_id = state.session_id
+        self._emit_hook("turn.started", {"turn_id": turn_id, "session_id": session_id})
+        return turn
 
     def open_step(self, turn_id: str, step_id: str) -> StepContract:
         logger.debug(f"LoopSessionLifecycleFacade.open_step: turn_id={turn_id!r}, step_id={step_id!r}")
@@ -198,7 +210,7 @@ class LoopSessionLifecycleFacade:
             state.turn = state.turn.reconcile_step()
             return step
 
-    def stop_turn(self, turn_id: str) -> TurnContract:
+    def stop_turn(self, turn_id: str, *, implicit_wait_turn: object | None = None) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.stop_turn: turn_id={turn_id!r}")
         state = self._state(turn_id)
         with self._lock:
@@ -207,17 +219,29 @@ class LoopSessionLifecycleFacade:
             if state.turn.state is TurnState.ADMITTED:
                 state.turn = state.turn.transition(TurnState.RUNNING)
             state.turn = state.turn.transition(TurnState.STOPPING)
-            return state.turn
+            turn = state.turn
+            session_id = state.session_id
+        payload: dict[str, Any] = {"turn_id": turn_id, "session_id": session_id}
+        if implicit_wait_turn is not None:
+            payload["implicit_wait_turn"] = implicit_wait_turn
+        self._emit_hook("turn.stopped", payload)
+        return turn
 
-    def complete_turn(self, turn_id: str) -> TurnContract:
+    def complete_turn(self, turn_id: str, *, implicit_wait_turn: object | None = None) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.complete_turn: turn_id={turn_id!r}")
         state = self._state(turn_id)
         with self._lock:
             if state.turn.state is not TurnState.STOPPING:
                 state.turn = state.turn.transition(TurnState.STOPPING)
             state.turn = state.turn.complete()
+            turn = state.turn
+            session_id = state.session_id
             logger.info(f"turn completed: turn_id={turn_id!r}")
-            return state.turn
+        payload: dict[str, Any] = {"turn_id": turn_id, "session_id": session_id, "outcome": "ok"}
+        if implicit_wait_turn is not None:
+            payload["implicit_wait_turn"] = implicit_wait_turn
+        self._emit_hook("turn.completed", payload)
+        return turn
 
     def fail_turn(self, turn_id: str) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.fail_turn: turn_id={turn_id!r}")
@@ -226,20 +250,28 @@ class LoopSessionLifecycleFacade:
             if state.turn.state in {TurnState.COMPLETED, TurnState.FAILED, TurnState.CANCELLED}:
                 return state.turn
             state.turn = state.turn.transition(TurnState.FAILED)
+            turn = state.turn
+            session_id = state.session_id
             logger.error(f"turn failed: turn_id={turn_id!r}")
             logger.warning(f"turn failed: turn_id={turn_id!r}")
             logger.info(f"turn failed: turn_id={turn_id!r}")
-            return state.turn
+        self._emit_hook("turn.failed", {"turn_id": turn_id, "session_id": session_id, "outcome": "error"})
+        return turn
 
     def cancel_turn(self, turn_id: str, *, reason: str = "cancellation requested", timeout: float | None = None) -> tuple[CleanupConformance, ...]:
         logger.debug(f"LoopSessionLifecycleFacade.cancel_turn: turn_id={turn_id!r}, reason={reason!r}")
         state = self._state(turn_id)
         reports = self._control.cancel_and_cleanup(state.cancellation_node, reason=reason, timeout=timeout)
+        emitted = False
         with self._lock:
             if state.turn.state not in {TurnState.COMPLETED, TurnState.FAILED, TurnState.CANCELLED}:
                 state.turn = state.turn.transition(TurnState.CANCELLED)
+                emitted = True
+            session_id = state.session_id
             logger.info(f"turn cancelled: turn_id={turn_id!r}, reason={reason!r}, cleanup_reports={len(reports)}")
-            return reports
+        if emitted:
+            self._emit_hook("turn.cancelled", {"turn_id": turn_id, "session_id": session_id, "reason": reason})
+        return reports
 
     def bind_cancellable(self, turn_id: str, target_id: str, *, cancel, cleanup) -> None:
         state = self._state(turn_id)

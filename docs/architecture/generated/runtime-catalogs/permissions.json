@@ -352,6 +352,11 @@
     {
       "effects": [],
       "execution_class": "pure",
+      "name": "next_prompt"
+    },
+    {
+      "effects": [],
+      "execution_class": "pure",
       "name": "output_digest"
     },
     {
@@ -414,6 +419,11 @@
       "effects": [],
       "execution_class": "pure",
       "name": "regex_lab"
+    },
+    {
+      "effects": [],
+      "execution_class": "pure",
+      "name": "reprompt_watch"
     },
     {
       "effects": [],

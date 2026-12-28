@@ -374,6 +374,9 @@ class RuntimeLifecycle:
         self.coordinator = ShutdownCoordinator(
             self.tracker, drain_deadline_seconds=drain_deadline_seconds
         )
+        self._interrupted_drain_lock = threading.Lock()
+        self._interrupted_drain_recorded = False
+        self.coordinator.add_interrupted_hook(self._record_interrupted_drain)
         self.metrics = MetricsRegistry(
             enabled=(
                 metrics_enabled
@@ -499,6 +502,50 @@ class RuntimeLifecycle:
                     self._ops_failed = True
                     return None
             return self._ops_store
+
+    def _record_interrupted_drain(self) -> None:
+        """Idempotently journal a single terminal interrupted-drain receipt (Rank #7)."""
+        with self._interrupted_drain_lock:
+            if self._interrupted_drain_recorded:
+                return
+            self._interrupted_drain_recorded = True
+        self.record_event(
+            component="lifecycle",
+            event_code="DRAIN_INTERRUPTED",
+            severity="WARNING",
+            summary="graceful drain deadline expired with active mutations",
+            detail={"active_mutations": int(self.coordinator.active_mutations)},
+        )
+
+    def retire_session_checkpoints(
+        self,
+        store: object,
+        session_id: str,
+        *,
+        terminal_durable: bool = True,
+    ) -> dict[str, object]:
+        """Reclaim checkpoints for an explicitly retired session (Rank #11)."""
+        from sonder_runtime.adapters.persistence.checkpoint_store import (
+            CheckpointStore,
+        )
+        from sonder_runtime.adapters.persistence.checkpoint_store import (
+            retire_session_checkpoints as _retire_checkpoints,
+        )
+
+        if not isinstance(store, CheckpointStore):
+            return {"deleted_checkpoints": 0, "status": "invalid_store"}
+        result = _retire_checkpoints(
+            store,
+            session_id,
+            terminal_durable=terminal_durable,
+            audit_event=lambda code, detail: self.record_event(
+                component="lifecycle",
+                event_code=code,
+                summary="session checkpoint retirement",
+                detail=detail,
+            ),
+        )
+        return result
 
     def record_event(self, **kwargs) -> None:
         store = self.operations()
@@ -1288,6 +1335,12 @@ class RuntimeLifecycle:
         }
         payload["telemetry"] = self.telemetry_snapshot()
         try:
+            from ..accelerators.npu.service import cached_warmup_status
+
+            payload["npu"] = {"warmup": cached_warmup_status()}
+        except Exception:
+            pass
+        try:
             import sonder_runtime.adapters.persistence.migrations as sonder_migrations
 
             payload["schemas"] = {
@@ -1410,9 +1463,55 @@ def get() -> RuntimeLifecycle:
 
 
 def reset_for_tests() -> None:
-    global _configured_config
+    global _configured_config, _CHECKPOINT_STORE
     with _instance_lock:
         if _instance is not None and not _instance.stop_probe():
             raise RuntimeError("configured lifecycle probe did not stop before reset")
         _configured_config = None
         _reset_instance()
+    with _CHECKPOINT_STORE_LOCK:
+        _CHECKPOINT_STORE = None
+
+
+_CHECKPOINT_STORE: object | None = None
+_CHECKPOINT_STORE_LOCK = threading.Lock()
+
+
+def _get_checkpoint_store() -> object | None:
+    """Return the lazily composed durable CheckpointStore, or None if unavailable."""
+    global _CHECKPOINT_STORE
+    with _CHECKPOINT_STORE_LOCK:
+        if _CHECKPOINT_STORE is not None:
+            return _CHECKPOINT_STORE
+        try:
+            from sonder_runtime.adapters.persistence.checkpoint_store import (
+                CheckpointStore,
+            )
+
+            explicit_path = os.environ.get("SONDER_CHECKPOINT_DB", "").strip()
+            if explicit_path:
+                _CHECKPOINT_STORE = CheckpointStore(explicit_path)
+            else:
+                from sonder_runtime.adapters.persistence import (
+                    migrations as sonder_migrations,
+                )
+
+                ops_path = sonder_migrations.store_db_paths()["operations"]
+                _CHECKPOINT_STORE = CheckpointStore(
+                    os.path.join(os.path.dirname(ops_path), "checkpoints.db")
+                )
+        except Exception:  # noqa: BLE001 - optional durable store degrades to None
+            return None
+        return _CHECKPOINT_STORE
+
+
+def retire_http_session_checkpoints(session_id: str) -> dict[str, object] | None:
+    """Best-effort checkpoint cleanup when a terminal session is retired or replaced (Rank #11)."""
+    store = _get_checkpoint_store()
+    if store is None or not session_id:
+        return None
+    try:
+        return get().retire_session_checkpoints(store, session_id, terminal_durable=True)
+    except Exception:  # noqa: BLE001 - session replacement must not abort on cleanup error
+        _LOG.debug("session checkpoint retirement failed when retiring session", exc_info=True)
+        return None

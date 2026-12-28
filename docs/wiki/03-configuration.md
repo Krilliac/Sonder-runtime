@@ -1850,6 +1850,16 @@ The tables below group additional `SONDER_*` variables read directly by `sonder_
 | `SONDER_STRATEGY_OBSERVE` | unset | Enable strategy observation mode (`bootstrap/strategy.py`). |
 | `SONDER_STRATEGY_CANARY_PERCENT` | `0` | Percentage (`0..100`) of strategy executions routed through the canary lane. |
 | `SONDER_STRATEGY_CHECKPOINT_DB` | `<state>/strategy/checkpoints.db` | Override SQLite path for strategy/codegen container checkpoints. |
+| `SONDER_CHECKPOINT_DB` | `<state>/checkpoints.db` | Explicit SQLite checkpoint database path override checked by web lifecycle diagnostics (`adapters/web/lifecycle.py`). |
+| `SONDER_RUNTIME_URL` | `http://127.0.0.1:11435` | Runtime HTTP base URL override used by CLI operator inspection commands (`__main__.py`). |
+| `SONDER_MODEL` | unset | Fallback model identifier reported for REPL KV-prefix prewarm hint scoping when no active model is pinned (`interfaces/repl/repl.py`). |
+| `SONDER_ORRERY_MODEL_PATH` | unset | Local Orrery model file path inspected for CPLM sidecar resolution (`adapters/inference/cplm_sidecar.py`). |
+| `SONDER_CPLM_SIDECAR_PATH` | unset | Explicit CPLM sidecar metadata file path override (`adapters/inference/cplm_sidecar.py`). |
+| `SONDER_STRICT_EMPTY_LENGTH` | `0` | When `1`/`true`, fail closed on empty content with `finish_reason=length` instead of fallback notes (`adapters/inference/si_response_meta.py`). |
+| `SONDER_EMPTY_LENGTH_FALLBACK` | `note` | Fallback policy (`note` or `strict`) when a length-truncated response carries empty content (`adapters/inference/si_response_meta.py`). |
+| `SONDER_ENABLE_P6` | `0` | Set to `1` to enable passive P6 next-prompt ranking and observation in the REPL/bootstrap (`bootstrap/next_prompt_agent_tools.py`). |
+| `SONDER_KV_PREFIX_PREWARM_OPT_IN` | `0` | Set to `1` to opt into P4-gated idle KV-prefix prewarm hint emission (`interfaces/repl/repl.py`). |
+| `SONDER_REQUIRE_IGPU_ISOLATION` | unset (`1` in isolated child) | Exported as `1` inside isolated UMA iGPU subprocesses to enforce strict dGPU masking (`adapters/accelerators/igpu_isolation_guard.py`). |
 
 #### GPU admission (`[gpu_admission]`)
 

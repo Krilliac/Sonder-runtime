@@ -59,6 +59,7 @@ def run_repo_ranked_map(
     token_budget = arguments.get("token_budget", DEFAULT_TOKEN_BUDGET)
     glob = arguments.get("glob", "*")
     language = arguments.get("language", "")
+    changed_file = arguments.get("changed_file")
     max_files = arguments.get("max_files", DEFAULT_MAX_FILES)
     max_symbols = arguments.get("max_symbols", DEFAULT_MAX_SYMBOLS)
 
@@ -66,6 +67,8 @@ def run_repo_ranked_map(
         return _error("invalid_arguments", "path must be a non-empty string")
     if not isinstance(query, str):
         return _error("invalid_arguments", "query must be a string")
+    if changed_file is not None and (not isinstance(changed_file, str) or not changed_file.strip()):
+        return _error("invalid_arguments", "changed_file must be a non-empty relative path string")
     if isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget <= 0:
         return _error("invalid_arguments", "token_budget must be a positive integer")
     if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files <= 0:
@@ -80,6 +83,7 @@ def run_repo_ranked_map(
             token_budget=token_budget,
             glob=str(glob or "*"),
             language=str(language or ""),
+            changed_file=changed_file,
             max_files=max_files,
             max_symbols=max_symbols,
             root_guard=root_guard,
@@ -112,6 +116,7 @@ def register(
         token_budget: int = DEFAULT_TOKEN_BUDGET,
         glob: str = "*",
         language: str = "",
+        changed_file: str | None = None,
         max_files: int = DEFAULT_MAX_FILES,
         max_symbols: int = DEFAULT_MAX_SYMBOLS,
     ) -> str:
@@ -123,6 +128,7 @@ def register(
             "token_budget": token_budget,
             "glob": glob,
             "language": language,
+            "changed_file": changed_file,
             "max_files": max_files,
             "max_symbols": max_symbols,
         }

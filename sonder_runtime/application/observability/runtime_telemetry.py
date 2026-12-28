@@ -27,6 +27,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Iterator, Mapping
 
+from ..ports.model_gateway import (
+    sanitize_draft_token_pair,
+    sanitize_lex_receipt_sha256,
+    sanitize_spec_method,
+)
 from ..ports.telemetry_sink import TelemetryEvent, TelemetrySink
 
 RUNTIME_EVENT_VOCABULARY = "sonder.runtime.events"
@@ -60,6 +65,62 @@ ENSEMBLE_MODES = frozenset({"prose", "code"})
 FANOUT_PHASES = frozenset({"started", "result", "completed", "failed"})
 ENSEMBLE_PHASES = frozenset({"started", "completed", "failed"})
 THINKING_DELEGATION_OUTCOMES = frozenset({"ok", "timeout", "unreachable", "skipped"})
+PREPACKER_STATUS_SCHEMA = "sonder.runtime.prepacker_status/1"
+PREPACKER_STATUS_VALUES = frozenset({"cold", "warm", "reused", "invalidated", "disabled", "error"})
+_LOWER_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+ALLOWED_PROVIDER_TIERS = frozenset({
+    "fast",
+    "general",
+    "code",
+    "reasoning",
+    "vision",
+    "security",
+    "creative",
+    "draft",
+    "default",
+    "local",
+    "planner",
+    "verifier",
+    "fallback",
+})
+PROVIDER_BINDING_TIERS = ALLOWED_PROVIDER_TIERS
+PROVIDER_BINDING_IDS = frozenset({
+    "sonder_inference",
+    "openai_compatible",
+    "openrouter",
+    "anthropic",
+    "ollama",
+    "local",
+    "local_q8",
+    "llamacpp",
+    "vllm",
+})
+_ALLOWED_FALLBACK_KEYS = PROVIDER_BINDING_TIERS | PROVIDER_BINDING_IDS
+_SAFE_PROVIDER_ID = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
+
+
+def _sanitize_provider_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _SAFE_PROVIDER_ID.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _sanitize_tier_provider_map(raw: object) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key not in ALLOWED_PROVIDER_TIERS:
+            continue
+        provider_id = _sanitize_provider_id(value)
+        if provider_id is not None:
+            out[key] = provider_id
+    return out
+
 
 _CORRELATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _LABEL = re.compile(r"[A-Za-z0-9._:/@+-]{1,96}")
@@ -432,6 +493,25 @@ def _sanitize_timings(
             maximum=_MAX_RATE,
         )
 
+    effective_spec_method = sanitize_spec_method(raw.get("effective_spec_method"))
+
+    fallback_proposed = raw.get("draft_tokens")
+    if fallback_proposed is None:
+        fallback_proposed = raw.get("draft_n")
+    fallback_accepted = raw.get("draft_accepted_tokens")
+    if fallback_accepted is None:
+        fallback_accepted = raw.get("draft_n_accepted")
+    proposed_draft, accepted_draft = sanitize_draft_token_pair(
+        raw.get("proposed_draft_tokens"),
+        raw.get("accepted_draft_tokens"),
+        fallback_proposed_raw=fallback_proposed,
+        fallback_accepted_raw=fallback_accepted,
+        maximum=_MAX_TOKEN_COUNT,
+    )
+
+    touched_vocab = _non_negative_int(raw.get("touched_vocab"))
+    lex_receipt_sha256 = sanitize_lex_receipt_sha256(raw.get("lex_receipt_sha256"))
+
     out: dict[str, object] = {}
     for key, value in (
         ("ttft_ms", ttft_ms),
@@ -444,6 +524,11 @@ def _sanitize_timings(
         ("backend_total_ms", backend_total_ms),
         ("prompt_eval_tps", prompt_eval_tps),
         ("decode_tps", decode_tps),
+        ("effective_spec_method", effective_spec_method),
+        ("proposed_draft_tokens", proposed_draft),
+        ("accepted_draft_tokens", accepted_draft),
+        ("touched_vocab", touched_vocab),
+        ("lex_receipt_sha256", lex_receipt_sha256),
     ):
         if value is not None:
             out[key] = value
@@ -718,16 +803,41 @@ class RuntimeTelemetry:
     # -- session ---------------------------------------------------------------
 
     def session_started(self, provider_bindings: Mapping[str, object]) -> None:
+        raw_fallbacks = provider_bindings.get("fallbacks")
+        clean_fallbacks: dict[str, list[str] | str] = {}
+        omitted_fallback_count = 0
+        if isinstance(raw_fallbacks, Mapping):
+            for key, value in raw_fallbacks.items():
+                if not isinstance(key, str) or key not in _ALLOWED_FALLBACK_KEYS:
+                    omitted_fallback_count += 1
+                    continue
+                if isinstance(value, str):
+                    pid = _sanitize_provider_id(value)
+                    if pid is not None:
+                        clean_fallbacks[key] = pid
+                elif isinstance(value, (list, tuple)):
+                    pids = [p for item in value[:8] if (p := _sanitize_provider_id(item)) is not None]
+                    if pids:
+                        clean_fallbacks[key] = pids
+        bindings_payload: dict[str, object] = {
+            "default_generation_provider": _sanitize_provider_id(
+                provider_bindings.get("default_generation_provider")
+            ),
+            "tier_providers": _sanitize_tier_provider_map(
+                provider_bindings.get("tier_providers")
+            ),
+            "embedding_provider": _sanitize_provider_id(
+                provider_bindings.get("embedding_provider")
+            ),
+            "fallbacks": clean_fallbacks,
+        }
+        if omitted_fallback_count > 0:
+            bindings_payload["omitted_fallback_count"] = min(omitted_fallback_count, 256)
         self._emit("session.started", {
             "role": "runtime",
             "version": self._version,
             "text_capture": "none",
-            "provider_bindings": {
-                "default_generation_provider": provider_bindings.get("default_generation_provider"),
-                "tier_providers": dict(provider_bindings.get("tier_providers") or {}),
-                "embedding_provider": provider_bindings.get("embedding_provider"),
-                "fallbacks": dict(provider_bindings.get("fallbacks") or {}),
-            },
+            "provider_bindings": bindings_payload,
         })
 
     def session_ended(self, *, emitted_events: int, dropped_events: int) -> None:
@@ -1278,6 +1388,105 @@ class RuntimeTelemetry:
         )
         return True
 
+    def prepacker_status(
+        self,
+        *,
+        status: str,
+        file_count: int = 0,
+        wire_bytes: int = 0,
+        block_count: int = 0,
+        dirty_blocks: int = 0,
+        cold_reads: int = 0,
+        hot_reads: int = 0,
+        prefix_sha256: str | None = None,
+        link_domain_closed: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        """Publish closed content-free ``runtime.prepacker.status`` diagnostic (Seam 7).
+
+        NEVER accepts or emits file paths or file bodies.
+        """
+        clean_status = status if isinstance(status, str) and status in PREPACKER_STATUS_VALUES else "error"
+        clean_digest = (
+            prefix_sha256
+            if isinstance(prefix_sha256, str) and _LOWER_SHA256_RE.fullmatch(prefix_sha256) is not None
+            else None
+        )
+        payload: dict[str, object] = {
+            "schema": PREPACKER_STATUS_SCHEMA,
+            "status": clean_status,
+            "file_count": _non_negative_int(file_count) or 0,
+            "wire_bytes": _non_negative_int(wire_bytes) or 0,
+            "block_count": _non_negative_int(block_count) or 0,
+            "dirty_blocks": _non_negative_int(dirty_blocks) or 0,
+            "cold_reads": _non_negative_int(cold_reads) or 0,
+            "hot_reads": _non_negative_int(hot_reads) or 0,
+            "prefix_sha256": clean_digest,
+            "link_domain_closed": bool(link_domain_closed),
+        }
+        self._emit(
+            "runtime.prepacker.status",
+            {"prepacker_status": payload},
+            session_id=sanitize_correlation_id(session_id),
+            level="WARNING" if clean_status == "error" else "INFO",
+        )
+        return payload
+
+    def fleet_snapshot(
+        self,
+        *,
+        transition: str,
+        running_agents: int = 0,
+        queued_agents: int = 0,
+        pressure_band: str = "UNKNOWN",
+        has_agent: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        """Publish bounded content-free ``fleet.snapshot`` transition telemetry (Wave-10 #15)."""
+        payload: dict[str, object] = {
+            "transition": str(transition or "")[:64],
+            "running_agents": _non_negative_int(running_agents) or 0,
+            "queued_agents": _non_negative_int(queued_agents) or 0,
+            "pressure_band": str(pressure_band or "UNKNOWN")[:32],
+            "has_agent": bool(has_agent),
+        }
+        self._emit(
+            "fleet.snapshot",
+            payload,
+            session_id=sanitize_correlation_id(session_id),
+            level="INFO",
+        )
+        return payload
+
+    def route_outcome(
+        self,
+        outcome: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        """Publish bounded content-free ``route.outcome`` telemetry (Wave-10 #11)."""
+        raw_tokens = outcome.get("total_tokens", 0)
+        raw_wall = outcome.get("total_wall_seconds", 0.0)
+        vp = outcome.get("verifier_passed")
+        helped = outcome.get("helped")
+        payload: dict[str, object] = {
+            "model": bounded_label(outcome.get("model")),
+            "prior_model": bounded_label(outcome.get("prior_model")) if outcome.get("prior_model") is not None else None,
+            "trigger": str(outcome.get("trigger") or "")[:64],
+            "verifier_passed": vp if type(vp) is bool else None,
+            "helped": helped if type(helped) is bool else None,
+            "total_tokens": _non_negative_int(raw_tokens) or 0,
+            "total_wall_seconds": _bounded_float(raw_wall, maximum=_MAX_DURATION_MS / 1000.0) or 0.0,
+            "within_budget": bool(outcome.get("within_budget", True)),
+        }
+        self._emit(
+            "route.outcome",
+            payload,
+            session_id=sanitize_correlation_id(session_id),
+            level="INFO",
+        )
+        return payload
+
 
 def current_turn() -> TelemetryTurn | None:
     """The telemetry turn bound on this thread, if any."""
@@ -1291,6 +1500,8 @@ __all__ = [
     "EXECUTION_MODES",
     "FANOUT_PHASES",
     "OUTCOMES",
+    "PREPACKER_STATUS_SCHEMA",
+    "PREPACKER_STATUS_VALUES",
     "PROVIDER_IDS",
     "RUNTIME_EVENT_VOCABULARY",
     "RUNTIME_EVENT_VOCABULARY_MAJOR",

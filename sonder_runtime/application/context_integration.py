@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from sonder_runtime.domain.context.hardware_sizing import (
     ContextSizing,
@@ -56,6 +56,7 @@ class ContextAssembly:
     replay: ReplayManifest | None = None
     prefix_observation: PrefixCacheObservation | None = None
     dedup: DeduplicationResult | None = None
+    incremental_pack: object | None = None
 
     def __post_init__(self) -> None:
         selections = dict(self.selections)
@@ -67,7 +68,7 @@ class ContextAssembly:
         """Keep immutable mapping proxies compatible with snapshot isolation."""
         copied = ContextAssembly(
             self.plan, dict(self.selections), self.sizing, self.prefix, self.replay,
-            self.prefix_observation, self.dedup,
+            self.prefix_observation, self.dedup, self.incremental_pack,
         )
         memo[id(self)] = copied
         return copied
@@ -120,6 +121,21 @@ class ContextAssemblyService:
         return result
 
 
+class IncrementalPackerPort(Protocol):
+    """Port for opt-in scoped incremental context delta packing."""
+
+    def prepare_edits(self, scope: object, policy: object) -> int: ...
+
+    def pack(
+        self,
+        scope: object,
+        paths: Sequence[str],
+        policy: object,
+        *,
+        reread: bool = False,
+    ) -> object: ...
+
+
 class ContextPlanningFacade:
     """Provider-neutral production boundary for one context decision.
 
@@ -142,6 +158,151 @@ class ContextPlanningFacade:
         self._prefix_cache = prefix_cache or PrefixManifestCache()
         self._last_good = LastGoodSnapshot()
         self._recovery = recovery
+        self._incremental_packers: dict[object, IncrementalPackerPort] = {}
+        self._prepackers: dict[object, object] = {}
+        self._prepacker_status_listener: Callable[[dict[str, object]], None] | None = None
+        self._default_incremental_scope: object | None = None
+        self._default_incremental_policy: object | None = None
+        self._default_incremental_paths: tuple[str, ...] = ()
+
+    def set_default_incremental_scope(
+        self,
+        scope: object,
+        *,
+        policy: object | None = None,
+        paths: Sequence[str] = (),
+    ) -> None:
+        """Configure the default workspace scope used when ``assemble`` omits explicit args."""
+        self._default_incremental_scope = scope
+        self._default_incremental_policy = policy
+        self._default_incremental_paths = tuple(paths)
+
+    def bind_incremental_packer(self, scope: object, packer: IncrementalPackerPort) -> None:
+        """Opt-in registration of one scoped incremental context packer."""
+        self._incremental_packers[scope] = packer
+
+    def set_prepacker_status_listener(
+        self, listener: Callable[[dict[str, object]], None] | None
+    ) -> None:
+        """Install an optional content-free prepacker status callback (Seam 7)."""
+        self._prepacker_status_listener = listener
+
+    def prepacker_status_snapshots(self) -> list[dict[str, object]]:
+        """Return closed content-free status snapshots for all bound prepackers."""
+        snapshots: list[dict[str, object]] = []
+        for prepacker in tuple(self._prepackers.values()):
+            snap_fn = getattr(prepacker, "status_snapshot", None)
+            if callable(snap_fn):
+                snap = snap_fn()
+                if isinstance(snap, dict):
+                    snapshots.append(dict(snap))
+            else:
+                snapshots.append(
+                    {
+                        "status": "cold",
+                        "file_count": 0,
+                        "wire_bytes": 0,
+                        "block_count": 0,
+                        "dirty_blocks": 0,
+                        "cold_reads": int(getattr(prepacker, "cold_reads", 0) or 0),
+                        "hot_reads": int(getattr(prepacker, "hot_reads", 0) or 0),
+                        "prefix_sha256": None,
+                        "link_domain_closed": bool(getattr(prepacker, "link_domain_closed", False)),
+                    }
+                )
+        return snapshots
+
+    def _notify_prepacker_status(self, prepacker: object, *, override_status: str | None = None) -> None:
+        listener = self._prepacker_status_listener
+        if listener is None:
+            return
+        snap_fn = getattr(prepacker, "status_snapshot", None)
+        snap: dict[str, object]
+        if callable(snap_fn):
+            raw = snap_fn()
+            snap = dict(raw) if isinstance(raw, dict) else {"status": "error"}
+        else:
+            snap = {
+                "status": "cold",
+                "file_count": 0,
+                "wire_bytes": 0,
+                "block_count": 0,
+                "dirty_blocks": 0,
+                "cold_reads": int(getattr(prepacker, "cold_reads", 0) or 0),
+                "hot_reads": int(getattr(prepacker, "hot_reads", 0) or 0),
+                "prefix_sha256": None,
+                "link_domain_closed": bool(getattr(prepacker, "link_domain_closed", False)),
+            }
+        if override_status is not None:
+            snap["status"] = override_status
+        try:
+            listener(snap)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _forward_prepacker_status(self, snap: dict[str, object]) -> None:
+        listener = self._prepacker_status_listener
+        if listener is None:
+            return
+        try:
+            listener(dict(snap))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def bind_prepacker(self, scope: object, prepacker: object) -> None:
+        """Opt-in registration of one scoped speculative turn prepacker."""
+        self._prepackers[scope] = prepacker
+        attach_fn = getattr(prepacker, "set_status_listener", None)
+        if callable(attach_fn):
+            attach_fn(self._forward_prepacker_status)
+        self._notify_prepacker_status(prepacker)
+
+    def close_incremental_resources(self) -> None:
+        """Deterministically close and release all bound packers and prepackers."""
+        packers = list(self._incremental_packers.values())
+        prepackers = list(self._prepackers.values())
+        self._incremental_packers.clear()
+        self._prepackers.clear()
+        for prepacker in prepackers:
+            attach_fn = getattr(prepacker, "set_status_listener", None)
+            if callable(attach_fn):
+                try:
+                    attach_fn(None)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._notify_prepacker_status(prepacker, override_status="invalidated")
+        self._default_incremental_scope = None
+        self._default_incremental_policy = None
+        self._default_incremental_paths = ()
+        for obj in (*packers, *prepackers):
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def evict_incremental_packer(self, scope: object) -> bool:
+        """Drop a scoped incremental packer on logout, admission loss, or session end."""
+        return self._incremental_packers.pop(scope, None) is not None
+
+    def prepare_incremental_edits(self, scope: object, policy: object) -> int:
+        """Post-write hook for confirmed local edits; returns 0 when no packer is bound."""
+        packer = self._incremental_packers.get(scope)
+        if packer is None:
+            return 0
+        return int(packer.prepare_edits(scope, policy))
+
+    def pack_incremental(
+        self,
+        scope: object,
+        paths: Sequence[str],
+        policy: object,
+        *,
+        reread: bool = False,
+    ) -> object | None:
+        """Run the opt-in scoped incremental packer, or return None when unbound."""
+        packer = self._incremental_packers.get(scope)
+        if packer is None:
+            return None
+        return packer.pack(scope, paths, policy, reread=reread)
 
     def assemble(
         self,
@@ -163,6 +324,11 @@ class ContextPlanningFacade:
         retrieval: object = None,
         request_id: str | None = None,
         replay_metadata: Mapping[str, object] | None = None,
+        incremental_scope: object | None = None,
+        incremental_paths: Sequence[str] = (),
+        incremental_policy: object | None = None,
+        incremental_reread: bool = False,
+        incremental_edits_pending: bool = False,
     ) -> ContextAssembly:
         """Assemble a bounded, explainable view and publish only complete views.
 
@@ -229,10 +395,42 @@ class ContextPlanningFacade:
             if request_id is not None
             else None
         )
+        incremental_pack: object | None = None
+        eff_scope = incremental_scope if incremental_scope is not None else self._default_incremental_scope
+        eff_policy = incremental_policy if incremental_policy is not None else self._default_incremental_policy
+        eff_paths: Sequence[str] = incremental_paths if incremental_paths else self._default_incremental_paths
+        if not eff_paths and rendered:
+            eff_paths = tuple(
+                rec.item_id
+                for rec in rendered
+                if isinstance(rec.item_id, str)
+                and 1 <= len(rec.item_id) <= 120
+                and "/" not in rec.item_id
+                and "\\" not in rec.item_id
+                and ":" not in rec.item_id
+            )
+        if (
+            eff_scope is not None
+            and eff_policy is not None
+            and eff_paths
+            and eff_scope in self._incremental_packers
+        ):
+            try:
+                if incremental_edits_pending:
+                    self.prepare_incremental_edits(eff_scope, eff_policy)
+                incremental_pack = self.pack_incremental(
+                    eff_scope,
+                    eff_paths,
+                    eff_policy,
+                    reread=incremental_reread,
+                )
+            except (PermissionError, ValueError, OSError):
+                # Fail safe to baseline context packing on cold scopes or policy rotation.
+                incremental_pack = None
         result = self._assembly.assemble(effective_model, items, section_budgets)
         result = ContextAssembly(
             result.plan, result.selections, sizing, prefix, replay,
-            prefix_observation, dedup,
+            prefix_observation, dedup, incremental_pack,
         )
         if not any(selection.emergency_overflow for selection in result.selections.values()):
             self._last_good.publish(result)
@@ -292,5 +490,5 @@ ContextAssemblyFacade = ContextPlanningFacade
 
 __all__ = [
     "ContextAssembly", "ContextAssemblyService", "ContextPlanningFacade",
-    "ContextAssemblyFacade",
+    "ContextAssemblyFacade", "IncrementalPackerPort",
 ]

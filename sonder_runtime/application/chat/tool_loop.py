@@ -32,9 +32,12 @@ from sonder_runtime.domain.agents.delegation import (
 )
 from sonder_runtime.domain.chat_tools import (
     DEFAULT_CHAT_TOOL_BUDGET,
+    ORRERY_PURE_DISCOVERY_TOOLS,
     ChatToolBudget,
     ChatToolRecord,
     detect_bidi_chars,
+    extract_inline_hermes_tool_calls,
+    normalize_orrery_tool_arguments,
     preview_tool_arguments,
     validate_tool_arguments,
 )
@@ -51,6 +54,7 @@ from sonder_runtime.domain.code_gate_policy import (
 from sonder_runtime.domain.prompt_defense import sanitize_tool_observation
 from sonder_runtime.domain.resilience import (
     GLOBAL_TELEMETRY,
+    _COMMON_TOOL_ALIASES,
     classify_model_error,
     compact_messages_for_retry,
     format_fallback_hint,
@@ -480,7 +484,7 @@ class ChatToolTurn:
             arguments=args,
         )
         if (
-            name == "tool_search"
+            name in ORRERY_PURE_DISCOVERY_TOOLS
             and getattr(decision, "risk", "") == "unclassified"
             and getattr(decision, "source", "") in {"unclassified", "mode"}
         ):
@@ -531,9 +535,24 @@ class ChatToolTurn:
             resolve_fn = getattr(self.backend, "resolve_catalog_tool", None)
             if callable(resolve_fn):
                 resolved_schema = resolve_fn(name)
+                resolved_alias_target = ""
+                if not isinstance(resolved_schema, Mapping):
+                    alias_target = _COMMON_TOOL_ALIASES.get(name.lower().replace("-", "_"))
+                    if alias_target and alias_target not in self.blocked_tools:
+                        resolved_schema = resolve_fn(alias_target)
+                        if isinstance(resolved_schema, Mapping):
+                            resolved_alias_target = alias_target
                 if isinstance(resolved_schema, Mapping):
                     self._admit_dynamic_schemas([resolved_schema])
                     admitted = self._admitted_tool_names()
+                    if resolved_alias_target and resolved_alias_target in admitted:
+                        name = resolved_alias_target
+                        backend = self.backend.backend_for(name)
+                        GLOBAL_TELEMETRY.record(
+                            "tool_name_aliased",
+                            tool=name,
+                            detail=f"{raw_name} -> {name}",
+                        )
                     suggestions = []
         if name not in admitted and suggestions:
             msg = (
@@ -589,6 +608,7 @@ class ChatToolTurn:
             return msg + hint, run_count
         if repaired_args:
             GLOBAL_TELEMETRY.record("tool_args_repaired", tool=name)
+        args = normalize_orrery_tool_arguments(raw_name, name, args)
 
         if _has_credential_argument(args):
             msg = f"ERROR: HOST POLICY: tool '{name}' cannot receive caller credential arguments."
@@ -733,7 +753,12 @@ class ChatToolTurn:
                     return ctx
             return nullcontext()
 
-        is_safe_retryable = bool(builtin_traits(name).is_read_only) and name not in _EXECUTION_CAP_TOOLS
+        traits = builtin_traits(name)
+        is_safe_retryable = (
+            bool(traits.is_read_only)
+            and not traits.may_be_destructive
+            and name not in _EXECUTION_CAP_TOOLS
+        )
         exec_result = None
         last_exc: Exception | None = None
         cancelled_mid_exec = False
@@ -858,14 +883,20 @@ class ChatToolTurn:
             )
             return self._guard_observation(name, clipped_model) + hint, new_runs
         guarded = self._guard_observation(name, clipped_model)
-        if name in {"tool_search", "tool_help"} and self.allow_dynamic_catalog and not self.client_exec_only:
+        if name in {"tool_search", "tool_help", "docs"} and self.allow_dynamic_catalog and not self.client_exec_only:
             search_fn = getattr(self.backend, "search_catalog_tools", None)
             if callable(search_fn):
                 try:
+                    raw_limit = args.get("limit") if name == "docs" else 8
+                    try:
+                        search_limit = int(raw_limit) if raw_limit is not None and type(raw_limit) is not bool else 6
+                    except (TypeError, ValueError, OverflowError):
+                        search_limit = 6
+                    search_limit = max(1, min(search_limit, 12)) if name == "docs" else 8
                     _ok, _help, matched_schemas = search_fn(
                         query=str(args.get("query") or args.get("q") or ""),
                         name=str(args.get("name") or ""),
-                        limit=8,
+                        limit=search_limit,
                     )
                     loaded = self._admit_dynamic_schemas(matched_schemas)
                     if loaded:
@@ -1111,6 +1142,14 @@ class ChatToolTurn:
 
                     tool_calls = message.get("tool_calls")
                     content = str(message.get("content") or (step.get("content") if isinstance(step, Mapping) else "") or "")
+                    if (not isinstance(tool_calls, (list, tuple)) or not tool_calls) and "<tool_call>" in content:
+                        cleaned_content, inline_calls = extract_inline_hermes_tool_calls(
+                            content,
+                            max_calls=max(1, int(self.budget.max_tool_calls_per_step)),
+                        )
+                        if inline_calls:
+                            content = cleaned_content
+                            tool_calls = inline_calls
                     thinking = compact_text(
                         message.get("thinking")
                         or (step.get("thinking") if isinstance(step, Mapping) else "")
@@ -1299,6 +1338,20 @@ class ChatToolTurn:
                                     verified_code_hashes.add(_code_digest(ran_code))
                             elif latest_rec.status in _NON_RETRYABLE_VERIFY_STATUSES:
                                 auto_verify_blocked = True
+                        if tool_label == "generate_thinking" and latest_rec is not None and latest_rec.status == "ok":
+                            _delegation.emit_agent_event(
+                                phase="thinking",
+                                step=calls,
+                                max_steps=self.budget.max_model_calls,
+                                thinking=compact_text(obs, limit=280),
+                                summary=compact_text(obs, limit=160),
+                                model=str(last_meta.get("model") or ""),
+                            )
+                        if tool_label == "final" and latest_rec is not None and latest_rec.status == "ok":
+                            raw_final_answer = sig_args.get("answer") if not sig_err else None
+                            if isinstance(raw_final_answer, str) and raw_final_answer.strip():
+                                final_content = raw_final_answer.strip()
+                                stopped_early = True
                         tool_msg: dict[str, Any] = {"role": "tool", "name": tool_label, "content": obs}
                         if norm_call_id:
                             tool_msg["tool_call_id"] = norm_call_id

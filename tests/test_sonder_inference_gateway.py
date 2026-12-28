@@ -650,6 +650,7 @@ def test_provider_status_keys_and_types_when_ready():
         "detail": "ready: 2 model(s), synthetic mock backend",
         "capabilities": ["chat", "fixed-endpoint"],
         "base_url": DEFAULT_BASE_URL,
+        "base_url_source": "default",
         "version": "0.1.0",
         "api_version": 1,
         "models": ["mock", "other"],
@@ -673,6 +674,7 @@ def test_provider_status_keys_and_types_when_ready():
                              "capabilities": None, "source": "unknown"}
                       for tier in ("fast", "general", "code", "reasoning", "vision", "security", "creative", "draft")},
         },
+        "batch_coalescing": None,
     }
 
 
@@ -2479,3 +2481,156 @@ def test_operation_model_strips_latest_for_explicit_embedding_ids():
                    configured="", operation="embed") == "nomic-embed-text"
     assert resolve(settings, "nomic-embed-text", tier="embedding",
                    configured="", operation="embed") == "nomic-embed-text"
+
+
+def test_observe_identity_cold_read_delay_after_capability_health_resolves_cleanly(monkeypatch):
+    import time as time_mod
+
+    monkeypatch.setattr(gateway_module, "HEALTH_PROBE_TIMEOUT_SECONDS", 0.15)
+    identity_doc = {
+        "schema": "sonder.inference.identity/1",
+        "model": "orrery-zero-1b-stage2-f16.gguf",
+        "synthetic": False,
+        "backend_identity": {
+            **IDENTITY,
+            "backend": "llamacpp",
+            "model": "orrery-zero-1b-stage2-f16.gguf",
+            "quantization": "F16",
+            "context_tokens": 8192,
+        },
+        "reason": None,
+    }
+    health_doc = _health(models=("orrery-zero-1b-stage2-f16.gguf",))
+    counts = {"health": 0, "identity": 0}
+
+    class ColdIdentityHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: ANN001
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path.startswith("/v1/sonder/health"):
+                counts["health"] += 1
+                raw = json.dumps(health_doc).encode("utf-8")
+                self.send_response(200)
+            elif self.path.startswith("/v1/sonder/identity"):
+                counts["identity"] += 1
+                if counts["identity"] == 1:
+                    # Cold GGUF SHA-256 + DXGI inventory exceeds health_timeout_seconds (0.15s).
+                    time_mod.sleep(0.35)
+                raw = json.dumps(identity_doc).encode("utf-8")
+                self.send_response(200)
+            else:
+                raw = b"{}"
+                self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ColdIdentityHandler)
+    port = httpd.server_address[1]
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        cfg = SonderInferenceConfig(
+            base_url="http://127.0.0.1:%d" % port,
+            model="orrery-zero-1b-stage2-f16.gguf",
+            health_timeout_seconds=0.15,
+            timeout_seconds=2.0,
+        )
+        gw = SonderInferenceGateway(cfg)
+        assert gw.capability_health().healthy is True
+        resolved = gw.backend_identity()
+        assert resolved == BackendIdentity.from_dict(identity_doc["backend_identity"])
+        # Cached within health TTL: immediate warm call makes no second HTTP GET.
+        before = counts["identity"]
+        assert gw.observe_identity().identity == resolved
+        assert counts["identity"] == before
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Cold first-call read timeout followed by fast warm retry also resolves cleanly,
+    # both after capability_health() and on a direct cold observe_identity() call.
+    def _assert_cold_retry_resolves(warm_health_first: bool) -> None:
+        attempts = {"identity": 0, "health": 0}
+
+        def flaky_cold_get(url, headers, timeout):
+            if "/v1/sonder/health" in url:
+                attempts["health"] += 1
+                return 200, json.dumps(health_doc).encode("utf-8")
+            if "/v1/sonder/identity" in url:
+                attempts["identity"] += 1
+                if attempts["identity"] == 1:
+                    raise socket.timeout("cold identity probe timed out")
+                return 200, json.dumps(identity_doc).encode("utf-8")
+            return 404, b"{}"
+
+        gw_retry = SonderInferenceGateway(
+            SonderInferenceConfig(
+                model="orrery-zero-1b-stage2-f16.gguf",
+                health_timeout_seconds=0.15,
+                timeout_seconds=2.0,
+            ),
+            get_transport=flaky_cold_get,
+        )
+        if warm_health_first:
+            assert gw_retry.capability_health().healthy is True
+        obs = gw_retry.observe_identity("orrery-zero-1b-stage2-f16.gguf")
+        assert obs.identity == BackendIdentity.from_dict(identity_doc["backend_identity"])
+        assert attempts["identity"] == 2
+
+    for warm_first in (True, False):
+        _assert_cold_retry_resolves(warm_first)
+
+    # A genuinely dead/stalled host still fails fast with DeadlineExceeded without retry loops.
+    dead_calls = []
+
+    def dead_get(url, headers, timeout):
+        dead_calls.append((url, timeout))
+        raise socket.timeout("dead host")
+
+    gw_dead = SonderInferenceGateway(
+        SonderInferenceConfig(health_timeout_seconds=0.15, timeout_seconds=2.0),
+        get_transport=dead_get,
+    )
+    with pytest.raises(DeadlineExceeded):
+        gw_dead.backend_identity()
+    # Only 1 tight identity attempt + 1 bounded health probe; no cold retry when health fails.
+    assert [u.rsplit("/", 1)[-1] for u, _ in dead_calls] == ["identity", "health"]
+    assert all(t <= 0.15 for _, t in dead_calls)
+
+    # connect_timeout_scope caps TCP connect timeout while preserving full socket read timeout.
+    import http.client
+    from sonder_runtime.adapters.inference.exchange_transport import (
+        _BudgetedHTTPConnection,
+        _ExchangeBudget,
+        connect_timeout_scope,
+    )
+
+    observed_timeouts: list[tuple[str, float | None]] = []
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    try:
+        with _ExchangeBudget(5.0) as budget, connect_timeout_scope(0.12):
+            conn = _BudgetedHTTPConnection(
+                "127.0.0.1", srv_sock.getsockname()[1], timeout=5.0, budget=budget,
+            )
+            orig_connect = http.client.HTTPConnection.connect
+
+            def spy_connect(self_conn):
+                observed_timeouts.append(("during_connect", self_conn.timeout))
+                orig_connect(self_conn)
+
+            monkeypatch.setattr(http.client.HTTPConnection, "connect", spy_connect)
+            conn.connect()
+            try:
+                observed_timeouts.append(("after_connect_sock", conn.sock.gettimeout()))
+            finally:
+                conn.close()
+    finally:
+        srv_sock.close()
+    assert observed_timeouts == [("during_connect", 0.12), ("after_connect_sock", 5.0)]
+
+

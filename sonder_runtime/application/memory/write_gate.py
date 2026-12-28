@@ -14,10 +14,15 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 from ...domain.common.errors import InvalidInput
+from ...domain.memory.governance import (
+    MemoryPolicy as GovernancePolicy,
+    should_store,
+)
 from .memory_policy import (
     MemoryClass,
     MemoryPolicy,
     PrivacyClass,
+    RetrievalDisposition,
     WriteDecision,
 )
 
@@ -71,11 +76,17 @@ def admit_memory_write(
     confidence: float | None = None,
     privacy: PrivacyClass | str = PrivacyClass.PUBLIC,
     policy: MemoryPolicy | None = None,
+    quality_check: bool = False,
+    existing_memories: Sequence[str] = (),
+    quality_policy: GovernancePolicy | None = None,
 ) -> WriteDecision:
     """Return the allow decision, or raise ``MemoryWriteRefused``.
 
     ``confidence=None`` means the caller has no estimate and declares the
     class's own write floor.  ``policy`` defaults to the default matrix.
+    When ``quality_check=True`` and ``explicit_confirmation=False`` (inferred
+    records only; asserted facts stay untouched), evaluates
+    ``domain.memory.governance.should_store`` against ``existing_memories``.
     """
     active = policy or _DEFAULT_POLICY
     if confidence is None:
@@ -91,6 +102,16 @@ def admit_memory_write(
     )
     if not decision.allowed:
         raise MemoryWriteRefused(decision)
+    if quality_check and not explicit_confirmation:
+        if not should_store(content, list(existing_memories), quality_policy):
+            raise MemoryWriteRefused(
+                WriteDecision(
+                    disposition=RetrievalDisposition.EXCLUDE,
+                    memory_class=decision.memory_class,
+                    reasons=("quality_gate_rejected",),
+                    policy_revision=decision.policy_revision,
+                )
+            )
     return decision
 
 

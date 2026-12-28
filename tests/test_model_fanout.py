@@ -1708,6 +1708,8 @@ def test_fanout_receipt_derives_remaining_cooldown_at_read_time(monkeypatch):
 def test_failed_result_exposes_only_closed_class_and_live_provider_retry_hint(monkeypatch, tmp_path):
     _isolated_durable_fanout(monkeypatch, tmp_path)
     monkeypatch.setenv("SONDER_ALLOW_CLOUD", "1")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
     raw_provider_detail = "provider body: private prompt should never persist"
     calls = []
     monkeypatch.setattr(server, "_get", lambda path: (
@@ -1728,9 +1730,16 @@ def test_failed_result_exposes_only_closed_class_and_live_provider_retry_hint(mo
     assert receipt["status"] == "completed"
     failure = receipt["failures"][0]
     assert failure["failure_class"] == "throttled"
-    assert 3_599_000 <= failure["retry_after_ms"] <= 3_600_000
+    assert failure["retry_after_ms"] == 3_600_000
     assert "retry_after_ts" not in failure
-    rendered = json.dumps(receipt)
+    # Advance clock past the >1s SQLite checkpoint latency window and confirm live relative decay.
+    clock[0] = 1_000_002.5
+    later_receipt = json.loads(server.model_fanout_status(receipt["run_id"]))
+    later_failure = later_receipt["failures"][0]
+    assert later_failure["failure_class"] == "throttled"
+    assert later_failure["retry_after_ms"] == 3_597_500
+    assert "retry_after_ts" not in later_failure
+    rendered = json.dumps(receipt) + json.dumps(later_receipt)
     assert raw_provider_detail not in rendered
     assert "private prompt" not in rendered
 

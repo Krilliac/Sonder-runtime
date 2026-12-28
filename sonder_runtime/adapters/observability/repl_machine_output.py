@@ -21,13 +21,15 @@ timing, feedback offer, and the interaction id the footer previously carried).
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Sequence
     from typing import TypedDict
 
-    class TurnPayload(TypedDict):
+    class _TurnPayloadRequired(TypedDict):
         schema: str
         label: str
         answer: str
@@ -36,6 +38,10 @@ if TYPE_CHECKING:
         interaction_id: str | None
         feedback_offered: bool
         hint: str
+
+    class TurnPayload(_TurnPayloadRequired, total=False):
+        next_prompts: list[dict[str, object]]
+        wakeup: dict[str, object]
 
 REPL_TURN_SCHEMA = "sonder.repl-turn.v1"
 ENV_FLAG = "SONDER_REPL_NDJSON"
@@ -59,20 +65,23 @@ def turn_payload(
     feedback_offered: bool = False,
     label: str | None = "Sonder",
     hint: str | None = "",
+    next_prompts: Sequence[Mapping[str, object]] | None = None,
+    wakeup: Mapping[str, object] | None = None,
 ) -> TurnPayload:
     """Build the stable ``sonder.repl-turn.v1`` mapping for one turn.
 
     ``hint`` carries the same known-failure next step the interactive error
     panel shows (``error_hint_formatting``), so a structured consumer is not
     worse off than a human at the terminal.  It is ``""`` whenever the panel
-    would have shown nothing.
+    would have shown nothing.  ``next_prompts`` is additive and omitted when
+    ``None`` so the default schema shape remains unchanged.
     """
     try:
         elapsed = max(0, int(elapsed_ms or 0))
     except (TypeError, ValueError, OverflowError):
         elapsed = 0
     identifier = str(interaction_id) if interaction_id else None
-    return {
+    payload: TurnPayload = {
         "schema": REPL_TURN_SCHEMA,
         "label": str(label or "Sonder"),
         "answer": str(answer or ""),
@@ -82,12 +91,28 @@ def turn_payload(
         "feedback_offered": bool(feedback_offered),
         "hint": str(hint or ""),
     }
+    if next_prompts is not None:
+        payload["next_prompts"] = [dict(item) for item in next_prompts]
+    if wakeup is not None:
+        payload["wakeup"] = dict(wakeup)
+    return payload
+
+
+def _sanitize_json_value(value: object) -> object:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item) for item in value]
+    return value
 
 
 def ndjson_line(payload: Mapping[str, object]) -> str:
-    """Serialize one payload as a single sorted-key ASCII JSON line."""
+    """Serialize one payload as a single strict, sorted-key ASCII JSON line."""
+    sanitized = _sanitize_json_value(dict(payload))
     return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
     )
 
 

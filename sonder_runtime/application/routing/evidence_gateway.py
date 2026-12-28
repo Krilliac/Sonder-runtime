@@ -30,7 +30,7 @@ class CapabilityEvidenceGateway:
     """
 
     def __init__(self, gateway, evidence, identity_for, *, mode="advisory",
-                 identity_key_for=None, clock=time.monotonic):
+                 identity_key_for=None, clock=time.monotonic, outcome_observer=None):
         if mode not in CAPABILITY_ROUTING_MODES:
             raise ValueError("capability routing must be advisory, strict or off")
         self._gateway = gateway
@@ -38,7 +38,58 @@ class CapabilityEvidenceGateway:
         self._identity_for = identity_for
         self._mode = mode
         self._identity_key_for = identity_key_for
+        self._clock = clock
+        self._outcome_observer = outcome_observer
         self._identity_cache = IdentityObservationCache(clock=clock)
+
+    def set_route_telemetry_emitter(self, emitter) -> None:
+        """Install or clear the bounded content-free ``route.outcome`` observer (Wave-10 #11)."""
+        self._outcome_observer = emitter
+
+    def _emit_outcome(self, route, reason: str, *, verified: bool, tokens_used: int, wall_s: float) -> None:
+        observer = self._outcome_observer
+        if observer is None:
+            return
+        try:
+            from sonder_runtime.domain.agents.roles import AgentRole, BudgetLimit
+            from sonder_runtime.domain.routing.capability_profiles import CapabilityProfile
+
+            from .capability_router import RouteDecision
+
+            decision = RouteDecision(
+                role=AgentRole.EDITOR,
+                model=str(route.model),
+                profile=CapabilityProfile(
+                    model=str(route.model),
+                    capabilities=frozenset(),
+                    backend=str(getattr(route, "provider_id", "local")),
+                ),
+                budget=BudgetLimit(),
+                escalated=False,
+                reason=str(reason or "")[:64],
+                escalation_count=0,
+                can_escalate=False,
+            )
+            outcome = decision.attribute_outcome(
+                verifier_passed=verified,
+                tokens_used=max(0, int(tokens_used)),
+                wall_seconds=max(0.0, float(wall_s)),
+            )
+            observer(
+                {
+                    "event": "route.outcome",
+                    "model": outcome.model,
+                    "prior_model": outcome.prior_model,
+                    "trigger": outcome.trigger,
+                    "verifier_passed": outcome.verifier_passed,
+                    "helped": outcome.helped,
+                    "total_tokens": outcome.total_tokens,
+                    "total_wall_seconds": outcome.total_wall_seconds,
+                    "within_budget": outcome.within_budget,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     @property
     def capabilities(self):
@@ -81,7 +132,9 @@ class CapabilityEvidenceGateway:
             logger.warning("capability fallback_used: retaining configured route; %s", reason)
         else:
             logger.info("capability route: %s", reason)
+        t0 = self._clock()
         response = self._gateway.generate(replace(request, _resolved_route=route), context)
+        wall_s = max(0.0, self._clock() - t0)
         if self._mode == "strict":
             current_identity = self._observe_identity(route, payload)
             if current_identity != identity:
@@ -90,7 +143,18 @@ class CapabilityEvidenceGateway:
         if route.provider_id == "ollama":
             actual_model = tagged_ollama_model(actual_model)
             expected_model = tagged_ollama_model(expected_model)
-        if actual_model != expected_model:
+        models_match = actual_model == expected_model
+        tok_total = max(0, int(getattr(response, "tokens_in", 0) or 0)) + max(
+            0, int(getattr(response, "tokens_out", 0) or 0)
+        )
+        self._emit_outcome(
+            route,
+            reason,
+            verified=bool(allowed and models_match),
+            tokens_used=tok_total,
+            wall_s=wall_s,
+        )
+        if not models_match:
             if self._mode == "strict":
                 raise DependencyUnavailable("backend answered with a different model")
             logger.warning("backend answered with a different model; retaining advisory response")

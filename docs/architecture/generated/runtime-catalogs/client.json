@@ -1,5 +1,5 @@
 {
-  "digest": "c7949795950eea98c1fc75d41df8bfcbf1cee41043fd84eb5d364b177a147685",
+  "digest": "ea3819d974e69736605cdf187e1272e67d51fbbea9db2c7520470a056b21704d",
   "events": [
     {
       "name": "approval.denied",
@@ -1225,6 +1225,7 @@
       "make_directory",
       "math_eval",
       "media_inspect",
+      "next_prompt",
       "output_digest",
       "plan_fallback",
       "process_list",
@@ -1237,6 +1238,7 @@
       "read_file",
       "reasoning_board",
       "regex_lab",
+      "reprompt_watch",
       "run_program",
       "run_script",
       "runtime_resilience_check",
@@ -1565,6 +1567,11 @@
         "summary": "Inspect bounded metadata, loudness, geometry, and hash for guarded WAV, MIDI, AVI, GLB/glTF, OBJ, or STL assets"
       },
       {
+        "name": "next_prompt",
+        "schema_available": true,
+        "summary": "Predict ranked, redacted next follow-up prompts (read-only)"
+      },
+      {
         "name": "output_digest",
         "schema_available": true,
         "summary": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path."
@@ -1623,6 +1630,11 @@
         "name": "regex_lab",
         "schema_available": true,
         "summary": "Pure bounded regex tester, match/group/span inspector, substitution previewer, and static ReDoS hazard analyzer"
+      },
+      {
+        "name": "reprompt_watch",
+        "schema_available": true,
+        "summary": "Manage RePrompt continuation and async-wait wakeup watches"
       },
       {
         "name": "run_program",
@@ -3901,6 +3913,42 @@
       "name": "media_inspect"
     },
     {
+      "description": "Predict ranked, redacted next follow-up prompts (read-only)",
+      "effects": [],
+      "execution_class": "pure",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "next_prompt"
+    },
+    {
       "description": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path.",
       "effects": [],
       "execution_class": "pure",
@@ -4333,6 +4381,104 @@
         "type": "object"
       },
       "name": "regex_lab"
+    },
+    {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches",
+      "effects": [],
+      "execution_class": "pure",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "arm_reprompt",
+              "watch",
+              "pause",
+              "resume",
+              "cancel",
+              "set_dag",
+              "dag_status"
+            ],
+            "type": "string"
+          },
+          "allow_empty": {
+            "type": "boolean"
+          },
+          "branch": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "delay_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "dependencies": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 24,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "head_sha": {
+            "maxLength": 40,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ci",
+              "task",
+              "file",
+              "timer"
+            ],
+            "type": "string"
+          },
+          "max_reprompts": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "objective": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "relpath": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 201,
+            "type": "string"
+          },
+          "resume_prompt": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "subgoal_id": {
+            "maxLength": 24,
+            "type": "string"
+          },
+          "task_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "watch_id": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "reprompt_watch"
     },
     {
       "description": "Run an argv-based program",

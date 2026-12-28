@@ -17,6 +17,7 @@ Nothing in this module ever overwrites the active release in place
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import math
@@ -537,28 +538,698 @@ def _default_opener(u, h):
     """Open an update download URL after public-address validation/pinning.
 
     Reuses web_tools' resolve-once-then-pin approach so the update fetch is
-    not a blind-SSRF primitive against internal hosts; falls back to a
-    validated plain urlopen when pinning is unavailable.
+    not a blind-SSRF primitive against internal hosts. When pinning is
+    unavailable (``addresses is None``), fails closed unless the operator
+    explicitly enabled ``SONDER_UPDATE_ALLOW_INSECURE_SOURCE=1``, in which
+    case redirects are still disabled.
     """
     import urllib.request
 
     addresses = _assert_public_update_source(u)
     req = urllib.request.Request(u, headers=h)
     if addresses:
-        # Once we hold pinned addresses the pinned open is the ONLY open.  A
-        # blanket `except Exception: pass` here used to fall through to the
-        # plain urlopen below, which re-resolves DNS and follows redirects
-        # unchecked: an origin that answered validation from a public address
-        # and then refused the pinned connection got the guard dropped and a
-        # second, unvalidated resolution — the exact SSRF primitive the
-        # resolve-once-then-pin path exists to deny.  Only a missing web_tools
-        # (validation never pinned anything, addresses is None) may use the
-        # plain path.
+        # Once we hold pinned addresses the pinned open is the ONLY open.
         import web_tools
 
         req._sonder_addresses = addresses
         return web_tools._urlopen(req, timeout=120)
-    return urllib.request.urlopen(req, timeout=120)
+    if not _env_flag("SONDER_UPDATE_ALLOW_INSECURE_SOURCE"):
+        raise TrustError("refusing unpinned update download without public address pinning")
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise TrustError("refusing redirect on unpinned update download")
+
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=120)
+
+
+def _redact_url(url: str) -> str:
+    """Drop URL credentials, path segments, query strings, and fragments before error reporting."""
+    import urllib.parse
+
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        host = parsed.hostname or ""
+        port = parsed.port
+        scheme = parsed.scheme
+        path = parsed.path
+    except ValueError:
+        return "<invalid-url>"
+    if not scheme or not host:
+        return "<invalid-url>"
+    host_display = f"[{host}]" if ":" in host else host
+    netloc = f"{host_display}:{port}" if port is not None else host_display
+    if path and path != "/":
+        redacted_path = "/<redacted-path>"
+    elif path == "/":
+        redacted_path = "/"
+    else:
+        redacted_path = ""
+    return f"{scheme}://{netloc}{redacted_path}"
+
+
+_STAGING_SUBDIR = ".sonder-update-staging"
+_WIN_GENERIC_READ = 0x80000000
+_WIN_GENERIC_WRITE = 0x40000000
+_WIN_DELETE = 0x00010000
+_WIN_OPEN_EXISTING = 3
+_WIN_CREATE_NEW = 1
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_WIN_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_BEGIN = 0
+_WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_WIN_FILE_RENAME_INFO_CLASS = 3
+_WIN_FILE_RENAME_INFO_EX_CLASS = 22
+_WIN_FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001
+_WIN_FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x00000002
+_WIN_ERROR_INVALID_PARAMETER = 87
+_WIN_ERROR_NOT_SUPPORTED = 50
+_WIN_ERROR_FILE_NOT_FOUND = 2
+_WIN_ERROR_PATH_NOT_FOUND = 3
+_WIN_ERROR_ALREADY_EXISTS = 183
+_WIN_ERROR_FILE_EXISTS = 80
+
+
+@dataclass(frozen=True, slots=True)
+class _HandleStat:
+    """Stat-like snapshot read directly from an open Win32 handle."""
+
+    st_mode: int
+    st_dev: int
+    st_ino: int
+    st_nlink: int
+    st_size: int
+    st_file_attributes: int
+
+
+def _strip_win_extended_prefix(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _win32_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = (
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.GetFileInformationByHandle.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    k32.GetFileInformationByHandle.restype = ctypes.c_int
+    k32.GetFinalPathNameByHandleW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    )
+    k32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+    k32.SetFilePointerEx.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_uint32,
+    )
+    k32.SetFilePointerEx.restype = ctypes.c_int
+    k32.ReadFile.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    )
+    k32.ReadFile.restype = ctypes.c_int
+    k32.SetFileInformationByHandle.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    k32.SetFileInformationByHandle.restype = ctypes.c_int
+    k32.GetCurrentProcess.argtypes = ()
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.LocalFree.argtypes = (ctypes.c_void_p,)
+    k32.LocalFree.restype = ctypes.c_void_p
+    return k32
+
+
+class _WinByHandleFileInformation(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTimeLow", ctypes.c_uint32),
+        ("ftCreationTimeHigh", ctypes.c_uint32),
+        ("ftLastAccessTimeLow", ctypes.c_uint32),
+        ("ftLastAccessTimeHigh", ctypes.c_uint32),
+        ("ftLastWriteTimeLow", ctypes.c_uint32),
+        ("ftLastWriteTimeHigh", ctypes.c_uint32),
+        ("dwVolumeSerialNumber", ctypes.c_uint32),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("nNumberOfLinks", ctypes.c_uint32),
+        ("nFileIndexHigh", ctypes.c_uint32),
+        ("nFileIndexLow", ctypes.c_uint32),
+    ]
+
+
+def _win32_current_user_sid() -> str | None:
+    """Return the current process user SID string for restrictive staging DACLs."""
+    try:
+        k32 = _win32_kernel32()
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        adv.OpenProcessToken.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))
+        adv.OpenProcessToken.restype = ctypes.c_int
+        adv.GetTokenInformation.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        )
+        adv.GetTokenInformation.restype = ctypes.c_int
+        adv.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p))
+        adv.ConvertSidToStringSidW.restype = ctypes.c_int
+        token = ctypes.c_void_p()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            return None
+        try:
+            needed = ctypes.c_uint32(0)
+            adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+            if needed.value == 0:
+                return None
+            buf = ctypes.create_string_buffer(needed.value)
+            if not adv.GetTokenInformation(token, 1, buf, needed.value, ctypes.byref(needed)):
+                return None
+            sid_ptr = ctypes.c_void_p.from_buffer_copy(buf.raw[: ctypes.sizeof(ctypes.c_void_p)])
+            str_sid = ctypes.c_wchar_p()
+            if not adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_sid)):
+                return None
+            try:
+                return str_sid.value
+            finally:
+                k32.LocalFree(str_sid)
+        finally:
+            k32.CloseHandle(token)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _win32_mark_handle_delete_on_close(handle: int) -> bool:
+    """Mark an exclusively locked Win32 handle for deletion via FileDispositionInfo."""
+    import struct as _struct
+
+    k32 = _win32_kernel32()
+    buf = ctypes.create_string_buffer(_struct.pack("<B", 1))
+    # FileDispositionInfo = 4
+    return bool(k32.SetFileInformationByHandle(handle, 4, buf, 1))
+
+
+def _apply_restrictive_staging_acl(staging_dir: str) -> None:
+    """Restrict updater staging directory permissions to owner/SYSTEM/Administrators (fail-closed)."""
+    if os.name != "nt":
+        os.chmod(staging_dir, 0o700)
+        return
+    sid = _win32_current_user_sid()
+    if not sid:
+        raise UpdateError("cannot resolve current user SID for updater staging ACL")
+    sddl = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})"
+    try:
+        k32 = _win32_kernel32()
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+        )
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+        adv.GetSecurityDescriptorDacl.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int),
+        )
+        adv.GetSecurityDescriptorDacl.restype = ctypes.c_int
+        adv.SetNamedSecurityInfoW.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        )
+        adv.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+        sd = ctypes.c_void_p()
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+            raise UpdateError(f"cannot build updater staging security descriptor: winerror={ctypes.get_last_error()}")
+        try:
+            present = ctypes.c_int(0)
+            defaulted = ctypes.c_int(0)
+            dacl = ctypes.c_void_p()
+            if not adv.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+                raise UpdateError(f"cannot extract updater staging DACL: winerror={ctypes.get_last_error()}")
+            if not present.value:
+                raise UpdateError("updater staging DACL missing")
+            # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION = 0x80000004
+            rc = int(adv.SetNamedSecurityInfoW(staging_dir, 1, 0x80000004, None, None, dacl, None))
+            if rc != 0:
+                raise UpdateError(f"cannot apply restrictive updater staging ACL: winerror={rc}")
+        finally:
+            k32.LocalFree(sd)
+    except UpdateError:
+        raise
+    except (OSError, AttributeError, ValueError) as exc:
+        raise UpdateError(f"updater staging ACL enforcement failed: {exc.__class__.__name__}") from None
+
+
+def _ensure_staging_dir(dest_parent: str, root_real: str, parent_identity: tuple[int, int]) -> tuple[str, tuple[int, int]]:
+    """Ensure updater-owned staging subdirectory inside ``dest_parent`` with restrictive ACL."""
+    root_pfx = root_real.rstrip(os.sep) + os.sep
+    root_pfx_nc = os.path.normcase(root_pfx)
+    dest_parent_real = os.path.realpath(dest_parent)
+    dest_parent_pfx = dest_parent_real.rstrip(os.sep) + os.sep
+    dest_parent_pfx_nc = os.path.normcase(dest_parent_pfx)
+    if _is_reparse_or_link(dest_parent):
+        raise UpdateError("refusing symlink download parent directory")
+    pst = os.lstat(dest_parent)
+    if (pst.st_dev, pst.st_ino) != parent_identity:
+        raise UpdateError("download parent directory changed before staging")
+    staging_norm = os.path.normpath(os.path.join(dest_parent_real, _STAGING_SUBDIR))
+    if not staging_norm.startswith(dest_parent_pfx) or not os.path.normcase(staging_norm).startswith(dest_parent_pfx_nc):
+        raise UpdateError("update staging directory escapes parent directory")
+    if os.path.lexists(staging_norm):
+        if _is_reparse_or_link(staging_norm):
+            raise UpdateError("refusing symlink or reparse update staging directory")
+        sst = os.lstat(staging_norm)
+        if not stat.S_ISDIR(sst.st_mode):
+            raise UpdateError("update staging path is not a directory")
+    else:
+        os.mkdir(staging_norm, 0o700)
+        if _is_reparse_or_link(staging_norm):
+            raise UpdateError("refusing symlink or reparse update staging directory")
+    staging_real = os.path.realpath(staging_norm)
+    if (
+        not staging_real.startswith(dest_parent_pfx)
+        or not os.path.normcase(staging_real).startswith(dest_parent_pfx_nc)
+        or not staging_real.startswith(root_pfx)
+        or not os.path.normcase(staging_real).startswith(root_pfx_nc)
+    ):
+        raise UpdateError("update staging directory escapes allowed directory")
+    sst_pre_acl = os.lstat(staging_real)
+    if _is_reparse_or_link(staging_real) or not stat.S_ISDIR(sst_pre_acl.st_mode):
+        raise UpdateError("refusing unsafe update staging directory")
+    _apply_restrictive_staging_acl(staging_real)
+    sst_final = os.lstat(staging_real)
+    if (
+        _is_reparse_or_link(staging_real)
+        or not stat.S_ISDIR(sst_final.st_mode)
+        or (sst_final.st_dev, sst_final.st_ino) != (sst_pre_acl.st_dev, sst_pre_acl.st_ino)
+    ):
+        raise UpdateError("refusing unsafe update staging directory")
+    return staging_real, (sst_final.st_dev, sst_final.st_ino)
+
+
+def _win32_handle_final_path(k32, handle: int) -> str:
+    buf = ctypes.create_unicode_buffer(1024)
+    n = k32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+    if n == 0 or n >= len(buf):
+        raise UpdateError("cannot resolve final path for open staging handle")
+    return _strip_win_extended_prefix(buf.value)
+
+
+def _win32_inspect_handle(k32, handle: int, label: str, *, confined_dir: str | None = None) -> _HandleStat:
+    info = _WinByHandleFileInformation()
+    if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        raise UpdateError(f"cannot inspect handle for {label}")
+    attrs = int(info.dwFileAttributes)
+    if attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+        raise UpdateError(f"refusing symlink or reparse {label}")
+    if attrs & _WIN_FILE_ATTRIBUTE_DIRECTORY:
+        raise UpdateError(f"refusing directory {label}")
+    links = int(info.nNumberOfLinks)
+    if links != 1:
+        raise UpdateError(f"refusing hard-linked or irregular {label}")
+    final_path = _win32_handle_final_path(k32, handle)
+    if confined_dir is not None:
+        pfx = os.path.realpath(confined_dir).rstrip(os.sep) + os.sep
+        final_norm = os.path.normpath(final_path)
+        if not os.path.normcase(final_norm).startswith(os.path.normcase(pfx)):
+            raise UpdateError(f"{label} resolves outside staging directory")
+    size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+    ino = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+    return _HandleStat(
+        st_mode=stat.S_IFREG | 0o600,
+        st_dev=int(info.dwVolumeSerialNumber),
+        st_ino=ino,
+        st_nlink=links,
+        st_size=size,
+        st_file_attributes=attrs,
+    )
+
+
+def _win32_open_no_reparse(
+    path: str,
+    *,
+    desired_access: int,
+    share_mode: int,
+    creation_disposition: int,
+    label: str,
+    confined_dir: str | None = None,
+) -> tuple[int, _HandleStat]:
+    """Open a regular single-link file without following reparse points (Win32 atomic open)."""
+    k32 = _win32_kernel32()
+    handle = k32.CreateFileW(
+        path,
+        desired_access,
+        share_mode,
+        None,
+        creation_disposition,
+        _WIN_FILE_FLAG_OPEN_REPARSE_POINT | _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if not handle or handle == _WIN_INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        raise UpdateError(f"cannot safely open {label}: winerror={err}")
+    try:
+        hst = _win32_inspect_handle(k32, handle, label, confined_dir=confined_dir)
+        return int(handle), hst
+    except BaseException:
+        k32.CloseHandle(handle)
+        raise
+
+
+def _win32_sha256_handle(handle: int) -> tuple[str, int]:
+    """Stream-hash SHA-256 directly through an already-opened locked Win32 handle."""
+    k32 = _win32_kernel32()
+    new_pos = ctypes.c_int64(0)
+    if not k32.SetFilePointerEx(handle, 0, ctypes.byref(new_pos), _WIN_FILE_BEGIN):
+        raise UpdateError("cannot rewind staging handle for verification")
+    digest = hashlib.sha256()
+    buf_size = 1 << 20
+    buf = ctypes.create_string_buffer(buf_size)
+    read_count = ctypes.c_uint32(0)
+    total = 0
+    while True:
+        if not k32.ReadFile(handle, buf, buf_size, ctypes.byref(read_count), None):
+            raise UpdateError(f"cannot read staging handle: winerror={ctypes.get_last_error()}")
+        n = int(read_count.value)
+        if n == 0:
+            break
+        digest.update(buf.raw[:n])
+        total += n
+    return digest.hexdigest(), total
+
+
+def _win32_rename_pinned_handle(handle: int, dst_path: str) -> None:
+    """Rename an open handle atomically while keeping its exclusive lock held."""
+    import struct as _struct
+
+    k32 = _win32_kernel32()
+    name_bytes = dst_path.encode("utf-16-le")
+    name_len = len(name_bytes)
+    # Try FileRenameInfoEx (POSIX replace semantics) first, then FileRenameInfo.
+    for info_class, flags_or_replace in (
+        (_WIN_FILE_RENAME_INFO_EX_CLASS, _WIN_FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _WIN_FILE_RENAME_FLAG_POSIX_SEMANTICS),
+        (_WIN_FILE_RENAME_INFO_CLASS, 1),
+    ):
+        # x64 layout: 4-byte flags/ReplaceIfExists + 4-byte pad + 8-byte RootDirectory + 4-byte FileNameLength + UTF-16LE name
+        payload_len = 20 + name_len + 2
+        buf = ctypes.create_string_buffer(payload_len)
+        _struct.pack_into("<I4xQI", buf, 0, flags_or_replace, 0, name_len)
+        ctypes.memmove(ctypes.addressof(buf) + 20, name_bytes, name_len)
+        if k32.SetFileInformationByHandle(handle, info_class, buf, payload_len):
+            return
+        err = ctypes.get_last_error()
+        if info_class == _WIN_FILE_RENAME_INFO_EX_CLASS and err in (
+            _WIN_ERROR_INVALID_PARAMETER,
+            _WIN_ERROR_NOT_SUPPORTED,
+        ):
+            continue
+        raise UpdateError(f"handle-pinned publish rename failed: winerror={err}")
+
+
+def _is_reparse_or_link(path: str) -> bool:
+    """Return True if ``path`` is a symlink, junction, or Windows reparse point."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if is_link_or_junction(path):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return bool(
+        stat.S_ISLNK(st.st_mode)
+        or (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    )
+
+
+def _open_staging_flags(base_flags: int) -> int:
+    return (
+        base_flags
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
+def _verify_single_link_regular(st: os.stat_result, label: str) -> None:
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise UpdateError(f"refusing hard-linked or irregular {label}")
+
+
+def _safe_unlink_if_same(path: str, expected_st: os.stat_result) -> None:
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) == (expected_st.st_dev, expected_st.st_ino):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _sha256_fd(fd: int) -> str:
+    """Stream-hash an already-opened, identity-verified descriptor without reopening by path."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _open_existing_single_link_read(
+    path: str, label: str, *, confined_dir: str | None = None
+) -> tuple[int, os.stat_result | _HandleStat]:
+    if os.name == "nt":
+        import msvcrt
+
+        k32 = _win32_kernel32()
+        handle, hst = _win32_open_no_reparse(
+            path,
+            desired_access=_WIN_GENERIC_READ,
+            share_mode=_WIN_FILE_SHARE_READ,
+            creation_disposition=_WIN_OPEN_EXISTING,
+            label=label,
+            confined_dir=confined_dir,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except OSError as exc:
+            k32.CloseHandle(handle)
+            raise UpdateError(f"cannot bind handle for {label}: {exc.__class__.__name__}") from None
+        return fd, hst
+    if _is_reparse_or_link(path):
+        raise UpdateError(f"refusing symlink {label}")
+    flags = _open_staging_flags(os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise UpdateError(f"cannot safely open {label}: {exc.__class__.__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            _safe_unlink_if_same(path, st)
+            raise UpdateError(f"refusing hard-linked or irregular {label}")
+        return fd, st
+    except UpdateError:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise UpdateError(f"cannot stat {label}: {exc.__class__.__name__}") from None
+
+
+def _open_existing_single_link_append(
+    path: str, label: str, *, confined_dir: str | None = None
+) -> tuple[int, os.stat_result | _HandleStat]:
+    if os.name == "nt":
+        import msvcrt
+
+        k32 = _win32_kernel32()
+        # FILE_APPEND_DATA (0x4) | SYNCHRONIZE (0x100000) | FILE_READ_ATTRIBUTES (0x80)
+        handle, hst = _win32_open_no_reparse(
+            path,
+            desired_access=0x00000004 | 0x00100000 | 0x00000080,
+            share_mode=0,
+            creation_disposition=_WIN_OPEN_EXISTING,
+            label=label,
+            confined_dir=confined_dir,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
+        except OSError as exc:
+            k32.CloseHandle(handle)
+            raise UpdateError(f"cannot bind handle for {label} resume: {exc.__class__.__name__}") from None
+        return fd, hst
+    if _is_reparse_or_link(path):
+        raise UpdateError(f"refusing symlink {label}")
+    flags = _open_staging_flags(os.O_WRONLY | os.O_APPEND)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise UpdateError(f"cannot safely open {label} for resume: {exc.__class__.__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            _safe_unlink_if_same(path, st)
+            raise UpdateError(f"refusing hard-linked or irregular {label}")
+        return fd, st
+    except UpdateError:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise UpdateError(f"cannot stat {label}: {exc.__class__.__name__}") from None
+
+
+def _open_exclusive_new_file(
+    path: str, label: str, *, confined_dir: str | None = None
+) -> tuple[int, os.stat_result | _HandleStat]:
+    if os.path.lexists(path):
+        if _is_reparse_or_link(path):
+            raise UpdateError(f"refusing symlink {label}")
+        st_existing = os.lstat(path)
+        if not stat.S_ISREG(st_existing.st_mode) or st_existing.st_nlink != 1:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise UpdateError(f"refusing hard-linked or irregular {label}")
+        os.unlink(path)
+    if os.name == "nt":
+        import msvcrt
+
+        k32 = _win32_kernel32()
+        handle, hst = _win32_open_no_reparse(
+            path,
+            desired_access=_WIN_GENERIC_WRITE | _WIN_GENERIC_READ,
+            share_mode=0,
+            creation_disposition=_WIN_CREATE_NEW,
+            label=label,
+            confined_dir=confined_dir,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        except OSError as exc:
+            k32.CloseHandle(handle)
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise UpdateError(f"cannot bind handle for {label}: {exc.__class__.__name__}") from None
+        return fd, hst
+    flags = _open_staging_flags(os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise UpdateError(f"cannot exclusively create {label}: {exc.__class__.__name__}") from None
+    try:
+        st = os.fstat(fd)
+        _verify_single_link_regular(st, label)
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_sidecar(
+    sidecar_path: str,
+    payload: dict[str, str],
+    *,
+    parent_identity: tuple[int, int] | None = None,
+) -> None:
+    if os.path.lexists(sidecar_path):
+        if _is_reparse_or_link(sidecar_path):
+            raise UpdateError("refusing symlink validator sidecar")
+        st_existing = os.lstat(sidecar_path)
+        if not stat.S_ISREG(st_existing.st_mode) or st_existing.st_nlink != 1:
+            _safe_unlink_if_same(sidecar_path, st_existing)
+            raise UpdateError("refusing hard-linked or irregular validator sidecar")
+    sidecar_parent = os.path.dirname(sidecar_path)
+    tmp_path = f"{sidecar_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd, _ = _open_exclusive_new_file(tmp_path, "validator sidecar temp file", confined_dir=sidecar_parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as vf:
+            vf.write(json.dumps(payload))
+            vf.flush()
+        if parent_identity is not None:
+            if _is_reparse_or_link(sidecar_parent):
+                raise UpdateError("validator sidecar parent directory became a symlink")
+            pst = os.lstat(sidecar_parent)
+            if (pst.st_dev, pst.st_ino) != parent_identity:
+                raise UpdateError("validator sidecar parent directory changed")
+        os.replace(tmp_path, sidecar_path)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _extract_response_validators(response) -> dict[str, str]:
+    """Extract normalized ETag / Last-Modified validators from an HTTP response."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return {}
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return {}
+    extracted: dict[str, str] = {}
+    for header_name, key in (("ETag", "etag"), ("Last-Modified", "last_modified")):
+        value = getter(header_name)
+        if value is None:
+            value = getter(header_name.lower())
+        if isinstance(value, str) and value.strip():
+            extracted[key] = value.strip()
+    return extracted
 
 
 def resumable_download(
@@ -572,6 +1243,7 @@ def resumable_download(
     max_bytes: int = 4 * (1 << 30),
     max_seconds: float = 300.0,
     opener=None,
+    destination_root: str | os.PathLike | None = None,
 ) -> dict:
     """Download ``url`` to ``destination`` resuming a prior ``.partial`` file.
 
@@ -596,22 +1268,162 @@ def resumable_download(
             not math.isfinite(max_seconds) or max_seconds <= 0):
         raise ValueError("download chunk size and deadline must be positive")
     deadline = time.monotonic() + max_seconds
-    dest = Path(destination)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".partial")
-    sidecar = dest.with_name(dest.name + ".partial.validators.json")
+
+    dest_norm = os.path.normpath(os.path.abspath(os.fspath(destination)))
+    if destination_root is not None:
+        root_real = os.path.realpath(os.fspath(destination_root))
+    else:
+        root_real = os.path.realpath(os.path.dirname(dest_norm))
+    root_pfx = root_real.rstrip(os.sep) + os.sep
+    if not dest_norm.startswith(root_pfx) or not os.path.normcase(dest_norm).startswith(os.path.normcase(root_pfx)):
+        raise UpdateError("download destination escapes allowed directory")
+    if _is_reparse_or_link(dest_norm):
+        raise UpdateError(f"refusing symlink download destination: {os.path.basename(dest_norm)}")
+    dest_real = os.path.realpath(dest_norm)
+    if not dest_real.startswith(root_pfx) or not os.path.normcase(dest_real).startswith(os.path.normcase(root_pfx)):
+        raise UpdateError("download destination escapes allowed directory")
+
+    dest_parent = os.path.dirname(dest_real)
+    if dest_parent != root_real and (
+        not dest_parent.startswith(root_pfx)
+        or not os.path.normcase(dest_parent).startswith(os.path.normcase(root_pfx))
+    ):
+        raise UpdateError("download parent directory escapes allowed directory")
+    os.makedirs(dest_parent, exist_ok=True)
+    if _is_reparse_or_link(dest_parent):
+        raise UpdateError("refusing symlink download parent directory")
+    parent_st_initial = os.lstat(dest_parent)
+    parent_identity = (parent_st_initial.st_dev, parent_st_initial.st_ino)
+
+    root_pfx_nc = os.path.normcase(root_pfx)
+    # Refuse pre-existing symlink/hard-link legacy partials sitting directly in dest_parent.
+    for legacy_path, legacy_label in (
+        (dest_real + ".partial", "partial download"),
+        (dest_real + ".partial.validators.json", "validator sidecar"),
+    ):
+        if os.path.lexists(legacy_path):
+            if _is_reparse_or_link(legacy_path):
+                raise UpdateError(f"refusing symlink {legacy_label}")
+            legacy_st = os.lstat(legacy_path)
+            _verify_single_link_regular(legacy_st, legacy_label)
+
+    staging_dir, staging_identity = _ensure_staging_dir(dest_parent, root_real, parent_identity)
+    staging_pfx = staging_dir.rstrip(os.sep) + os.sep
+    staging_pfx_nc = os.path.normcase(staging_pfx)
+    base_name = os.path.basename(dest_real)
+    partial_norm = os.path.normpath(os.path.join(staging_dir, base_name + ".partial"))
+    sidecar_norm = os.path.normpath(os.path.join(staging_dir, base_name + ".partial.validators.json"))
+    if (
+        not partial_norm.startswith(staging_pfx)
+        or not sidecar_norm.startswith(staging_pfx)
+        or not os.path.normcase(partial_norm).startswith(staging_pfx_nc)
+        or not os.path.normcase(sidecar_norm).startswith(staging_pfx_nc)
+    ):
+        raise UpdateError("download staging path escapes updater staging directory")
+    if _is_reparse_or_link(partial_norm) or _is_reparse_or_link(sidecar_norm):
+        raise UpdateError("refusing symlink partial or validator sidecar")
+    partial_real = os.path.realpath(partial_norm)
+    sidecar_real = os.path.realpath(sidecar_norm)
+    if (
+        not partial_real.startswith(staging_pfx)
+        or not sidecar_real.startswith(staging_pfx)
+        or not os.path.normcase(partial_real).startswith(staging_pfx_nc)
+        or not os.path.normcase(sidecar_real).startswith(staging_pfx_nc)
+    ):
+        raise UpdateError("download staging path escapes updater staging directory")
+
+    legacy_partial = dest_real + ".partial"
+    legacy_sidecar = dest_real + ".partial.validators.json"
+    if not os.path.lexists(partial_real) and os.path.lexists(legacy_partial):
+        lp_fd, lp_st = _open_existing_single_link_read(
+            legacy_partial, "partial download", confined_dir=dest_parent
+        )
+        oversized_legacy = False
+        migrated_fd = -1
+        try:
+            if int(lp_st.st_size) > expected_length:
+                os.close(lp_fd)
+                lp_fd = -1
+                os.unlink(legacy_partial)
+                if os.path.lexists(legacy_sidecar):
+                    os.unlink(legacy_sidecar)
+                raise UpdateError("partial download exceeds signed length")
+            migrated_fd, _migrated_st = _open_exclusive_new_file(
+                partial_real, "partial download", confined_dir=staging_dir
+            )
+            copied_bytes = 0
+            with os.fdopen(lp_fd, "rb") as lpf:
+                lp_fd = -1
+                with os.fdopen(migrated_fd, "wb") as mf:
+                    migrated_fd = -1
+                    while True:
+                        chunk = lpf.read(65_536)
+                        if not chunk:
+                            break
+                        copied_bytes += len(chunk)
+                        if copied_bytes > expected_length:
+                            oversized_legacy = True
+                            break
+                        mf.write(chunk)
+                    if not oversized_legacy:
+                        mf.flush()
+        finally:
+            if lp_fd >= 0:
+                os.close(lp_fd)
+            if migrated_fd >= 0:
+                os.close(migrated_fd)
+        if oversized_legacy:
+            if os.path.lexists(partial_real):
+                os.unlink(partial_real)
+            if os.path.lexists(legacy_partial):
+                os.unlink(legacy_partial)
+            if os.path.lexists(legacy_sidecar):
+                os.unlink(legacy_sidecar)
+            raise UpdateError("partial download exceeds signed length")
+        os.unlink(legacy_partial)
+        if not os.path.lexists(sidecar_real) and os.path.lexists(legacy_sidecar):
+            ls_fd, _ls_st = _open_existing_single_link_read(
+                legacy_sidecar, "validator sidecar", confined_dir=dest_parent
+            )
+            legacy_val_obj = None
+            try:
+                with os.fdopen(ls_fd, "r", encoding="utf-8") as lsf:
+                    ls_fd = -1
+                    legacy_val_obj = json.loads(lsf.read(65_536))
+            except (OSError, ValueError):
+                legacy_val_obj = None
+            finally:
+                if ls_fd >= 0:
+                    os.close(ls_fd)
+            if isinstance(legacy_val_obj, dict):
+                _atomic_write_sidecar(
+                    sidecar_real, legacy_val_obj, parent_identity=staging_identity
+                )
+            if os.path.lexists(legacy_sidecar):
+                os.unlink(legacy_sidecar)
 
     prior_validators = {}
-    if sidecar.exists():
+    if os.path.lexists(sidecar_real):
+        vfd, _vst = _open_existing_single_link_read(
+            sidecar_real, "validator sidecar", confined_dir=staging_dir
+        )
         try:
-            prior_validators = json.loads(sidecar.read_text(encoding="utf-8"))
+            with os.fdopen(vfd, "r", encoding="utf-8") as vf:
+                prior_validators = json.loads(vf.read())
         except (OSError, ValueError):
             prior_validators = {}
 
-    have = partial.stat().st_size if partial.exists() else 0
+    have = 0
+    if os.path.lexists(partial_real):
+        pfd, pst = _open_existing_single_link_read(
+            partial_real, "partial download", confined_dir=staging_dir
+        )
+        os.close(pfd)
+        have = int(pst.st_size)
     if have > expected_length:
-        partial.unlink()
-        sidecar.unlink(missing_ok=True)
+        os.unlink(partial_real)
+        if os.path.lexists(sidecar_real):
+            os.unlink(sidecar_real)
         raise UpdateError("partial download exceeds signed length")
     resume = False
     if have and validators and prior_validators:
@@ -620,8 +1432,10 @@ def resumable_download(
             prior_validators.get(k) == v for k, v in validators.items()
         ) and prior_validators == dict(validators)
     if not resume and have:
-        # Upstream changed (or no validators): discard the stale partial.
-        partial.unlink()
+        # Upstream changed (or no validators): discard stale partial and sidecar.
+        os.unlink(partial_real)
+        if os.path.lexists(sidecar_real):
+            os.unlink(sidecar_real)
         have = 0
 
     headers = {}
@@ -630,20 +1444,45 @@ def resumable_download(
 
     open_fn = opener or _default_opener
     resumed = False
-    with open_fn(url, headers) as response:
+    safe_url = _redact_url(url)
+    try:
+        response_ctx = open_fn(url, headers)
+    except (TrustError, UpdateError):
+        raise
+    except Exception as exc:
+        raise UpdateError(
+            f"download failed for {safe_url}: {exc.__class__.__name__}"
+        ) from None
+    partial_identity: tuple[int, int] | None = None
+    with response_ctx as response:
         status = getattr(response, "status", 200)
         if resume and have and status == 206:
             resumed = True
-            mode = "ab"
+            sink_fd, sink_st = _open_existing_single_link_append(
+                partial_real, "partial download", confined_dir=staging_dir
+            )
+            if sink_st.st_size != have:
+                os.close(sink_fd)
+                raise UpdateError("partial download size changed before resume")
         else:
-            # 200 (server ignored Range or fresh start): overwrite.
-            mode = "wb"
+            # 200 (server ignored Range or fresh start): create exclusively.
             have = 0
-        if validators:
-            sidecar.write_text(json.dumps(dict(validators)), encoding="utf-8")
+            sink_fd, sink_st = _open_exclusive_new_file(
+                partial_real, "partial download", confined_dir=staging_dir
+            )
+        partial_identity = (sink_st.st_dev, sink_st.st_ino)
+        persisted_validators = dict(validators) if validators else _extract_response_validators(response)
+        if persisted_validators:
+            try:
+                _atomic_write_sidecar(sidecar_real, persisted_validators, parent_identity=staging_identity)
+            except BaseException:
+                os.close(sink_fd)
+                if not resumed and os.path.lexists(partial_real):
+                    _safe_unlink_if_same(partial_real, sink_st)
+                raise
         written = have
         try:
-            with open(partial, mode) as sink:
+            with os.fdopen(sink_fd, "ab" if resumed else "wb") as sink:
                 while True:
                     if time.monotonic() >= deadline:
                         raise UpdateError("download exceeded total deadline")
@@ -656,33 +1495,202 @@ def resumable_download(
                         raise UpdateError("download exceeds signed length")
                     sink.write(chunk)
                     written += len(chunk)
+                sink.flush()
         except UpdateError:
-            partial.unlink(missing_ok=True)
-            sidecar.unlink(missing_ok=True)
+            if os.path.lexists(partial_real):
+                os.unlink(partial_real)
+            if os.path.lexists(sidecar_real):
+                os.unlink(sidecar_real)
             raise
 
-    total = partial.stat().st_size
-    if expected_length is not None and total != expected_length:
-        partial.unlink(missing_ok=True)
-        sidecar.unlink(missing_ok=True)
-        raise UpdateError(
-            "downloaded length %d != expected %d" % (total, expected_length)
+    if os.name == "nt":
+        k32 = _win32_kernel32()
+        handle, verify_hst = _win32_open_no_reparse(
+            partial_real,
+            desired_access=_WIN_GENERIC_READ | _WIN_DELETE,
+            share_mode=0,
+            creation_disposition=_WIN_OPEN_EXISTING,
+            label="staged archive",
+            confined_dir=staging_dir,
         )
-    if expected_sha256 is not None:
-        actual = _sha256_file(partial)
-        if actual != expected_sha256:
-            partial.unlink(missing_ok=True)
-            sidecar.unlink(missing_ok=True)
-            raise TrustError("downloaded hash mismatch for %s" % dest.name)
-    os.replace(partial, dest)
-    if sidecar.exists():
-        sidecar.unlink()
+        total = int(verify_hst.st_size)
+        actual_sha256: str | None = None
+        length_mismatch = False
+        hash_mismatch = False
+        deleted_via_handle = False
+        try:
+            if partial_identity is not None and (verify_hst.st_dev, verify_hst.st_ino) != partial_identity:
+                raise UpdateError("staged partial identity changed before verification")
+            if expected_length is not None and total != expected_length:
+                length_mismatch = True
+            elif expected_sha256 is not None:
+                actual_sha256, hashed_len = _win32_sha256_handle(handle)
+                if hashed_len != total:
+                    raise UpdateError("staged archive size changed during verification")
+                if actual_sha256 != expected_sha256:
+                    hash_mismatch = True
+            if length_mismatch or hash_mismatch:
+                deleted_via_handle = _win32_mark_handle_delete_on_close(handle)
+            else:
+                if _is_reparse_or_link(dest_parent):
+                    raise UpdateError("download parent directory became a symlink before publish")
+                parent_st_publish = os.lstat(dest_parent)
+                if (parent_st_publish.st_dev, parent_st_publish.st_ino) != parent_identity:
+                    raise UpdateError("download parent directory changed before publish")
+                if _is_reparse_or_link(dest_real):
+                    raise UpdateError("refusing symlink download destination before publish")
+                dest_publish = os.path.realpath(dest_real)
+                if (
+                    not dest_publish.startswith(root_pfx)
+                    or not os.path.normcase(dest_publish).startswith(root_pfx_nc)
+                ):
+                    raise UpdateError("download destination escapes allowed directory before publish")
+                _win32_inspect_handle(k32, handle, "staged archive", confined_dir=staging_dir)
+                # Handle-pinned rename executes while share_mode=0 still locks the verified bytes.
+                _win32_rename_pinned_handle(handle, dest_publish)
+        finally:
+            k32.CloseHandle(handle)
+        if length_mismatch:
+            if not deleted_via_handle and os.path.lexists(partial_real):
+                _safe_unlink_if_same(partial_real, verify_hst)
+            if os.path.lexists(sidecar_real):
+                try:
+                    os.unlink(sidecar_real)
+                except OSError:
+                    pass
+            raise UpdateError(
+                "downloaded length %d != expected %d" % (total, expected_length)
+            )
+        if hash_mismatch:
+            if not deleted_via_handle and os.path.lexists(partial_real):
+                _safe_unlink_if_same(partial_real, verify_hst)
+            if os.path.lexists(sidecar_real):
+                try:
+                    os.unlink(sidecar_real)
+                except OSError:
+                    pass
+            raise TrustError("downloaded hash mismatch for %s" % os.path.basename(dest_real))
+    else:
+        verify_fd, verify_st = _open_existing_single_link_read(
+            partial_real, "partial download", confined_dir=staging_dir
+        )
+        actual_sha256 = None
+        try:
+            total = int(verify_st.st_size)
+            if partial_identity is not None and (verify_st.st_dev, verify_st.st_ino) != partial_identity:
+                raise UpdateError("staged partial identity changed before verification")
+            if expected_length is not None and total != expected_length:
+                actual_sha256 = None
+            elif expected_sha256 is not None:
+                actual_sha256 = _sha256_fd(verify_fd)
+            if expected_length is not None and total != expected_length:
+                pass
+            elif expected_sha256 is not None and actual_sha256 != expected_sha256:
+                pass
+            else:
+                if _is_reparse_or_link(dest_parent):
+                    raise UpdateError("download parent directory became a symlink before publish")
+                parent_st_publish = os.lstat(dest_parent)
+                if (parent_st_publish.st_dev, parent_st_publish.st_ino) != parent_identity:
+                    raise UpdateError("download parent directory changed before publish")
+                if _is_reparse_or_link(dest_real):
+                    raise UpdateError("refusing symlink download destination before publish")
+                dest_publish = os.path.realpath(dest_real)
+                if (
+                    not dest_publish.startswith(root_pfx)
+                    or not os.path.normcase(dest_publish).startswith(root_pfx_nc)
+                ):
+                    raise UpdateError("download destination escapes allowed directory before publish")
+                final_st = os.lstat(partial_real)
+                _verify_single_link_regular(final_st, "staged archive")
+                if partial_identity is not None and (final_st.st_dev, final_st.st_ino) != partial_identity:
+                    raise UpdateError("staged archive identity changed before publish")
+                os.replace(partial_real, dest_publish)
+        finally:
+            os.close(verify_fd)
+        if expected_length is not None and total != expected_length:
+            if os.path.lexists(partial_real):
+                _safe_unlink_if_same(partial_real, verify_st)
+            if os.path.lexists(sidecar_real):
+                os.unlink(sidecar_real)
+            raise UpdateError(
+                "downloaded length %d != expected %d" % (total, expected_length)
+            )
+        if expected_sha256 is not None and actual_sha256 != expected_sha256:
+            if os.path.lexists(partial_real):
+                _safe_unlink_if_same(partial_real, verify_st)
+            if os.path.lexists(sidecar_real):
+                os.unlink(sidecar_real)
+            raise TrustError("downloaded hash mismatch for %s" % os.path.basename(dest_real))
+    if os.path.lexists(sidecar_real):
+        os.unlink(sidecar_real)
     return {
-        "path": str(dest),
+        "path": dest_real,
         "bytes": total,
         "resumed": resumed,
         "resumed_from": have if resumed else 0,
     }
+
+
+def _validate_archive_filename(archive_name: str) -> str:
+    """Accept only a single portable archive filename without path segments."""
+    if (
+        not isinstance(archive_name, str)
+        or not archive_name
+        or "/" in archive_name
+        or "\\" in archive_name
+        or ":" in archive_name
+        or "\x00" in archive_name
+        or archive_name.startswith(".")
+    ):
+        raise UpdateError("archive name must be a single portable filename")
+    return archive_name
+
+
+def stage_remote_archive(
+    url: str,
+    destination_dir: str | os.PathLike,
+    *,
+    archive_name: str,
+    expected_length: int,
+    expected_sha256: str,
+    validators: dict | None = None,
+    chunk_size: int = 1 << 20,
+    max_bytes: int = 4 * (1 << 30),
+    max_seconds: float = 300.0,
+    opener=None,
+) -> dict:
+    """Fetch and verify a remote update archive into ``destination_dir``.
+
+    Routes every production remote download through :func:`resumable_download`
+    so SSRF pinning (V2), signed length/SHA-256 verification, validator-gated
+    ``.partial`` resume, and destination confinement always apply.
+    """
+    name = _validate_archive_filename(archive_name)
+    root_real = os.path.realpath(os.fspath(destination_dir))
+    os.makedirs(root_real, exist_ok=True)
+    root_pfx = root_real.rstrip(os.sep) + os.sep
+    root_pfx_nc = os.path.normcase(root_pfx)
+    cand_norm = os.path.normpath(os.path.join(root_real, name))
+    if not cand_norm.startswith(root_pfx) or not os.path.normcase(cand_norm).startswith(root_pfx_nc):
+        raise UpdateError("staged archive path escapes destination directory")
+    if _is_reparse_or_link(cand_norm):
+        raise UpdateError(f"refusing symlink staged archive target: {name}")
+    dest_real = os.path.realpath(cand_norm)
+    if not dest_real.startswith(root_pfx) or not os.path.normcase(dest_real).startswith(root_pfx_nc):
+        raise UpdateError("staged archive path escapes destination directory")
+    return resumable_download(
+        url,
+        cand_norm,
+        expected_length=expected_length,
+        expected_sha256=expected_sha256,
+        validators=validators,
+        chunk_size=chunk_size,
+        max_bytes=max_bytes,
+        max_seconds=max_seconds,
+        opener=opener,
+        destination_root=root_real,
+    )
 
 
 def switch_active_pointer(

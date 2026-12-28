@@ -16,6 +16,7 @@ from ...domain.common.errors import DependencyUnavailable
 
 FIM_MARKERS = frozenset({"fim", "infill"})
 COMPLETIONS_PATH = "/v1/completions"
+V1_INFILL_PATH = "/v1/infill"
 INFILL_PATH = "/infill"
 
 _SUFFIX_REFUSAL_WORDS = ("not supported", "unsupported", "unknown", "not allowed", "unrecognized")
@@ -53,8 +54,10 @@ def build_infill_payload(
     max_tokens: int,
     temperature: float | None,
     stop: Sequence[str],
+    extra: Sequence[Mapping[str, str]] = (),
+    prompt: str = "",
 ) -> dict[str, object]:
-    """Body for the llama.cpp-style ``/infill`` endpoint."""
+    """Body for the Sonder Inference ``/v1/infill`` (and llama.cpp ``/infill``) endpoint."""
     payload: dict[str, object] = {
         "model": model,
         "input_prefix": prefix,
@@ -62,6 +65,13 @@ def build_infill_payload(
         "n_predict": max_tokens,
         "stream": False,
     }
+    if prompt:
+        payload["prompt"] = prompt
+    if extra:
+        payload["input_extra"] = [
+            {"filename": str(item.get("filename", "tmp")), "text": str(item["text"])}
+            for item in extra
+        ]
     if temperature is not None:
         payload["temperature"] = float(temperature)
     if stop:
@@ -95,27 +105,28 @@ def parse_completions_response(
 
 
 def parse_infill_response(
-    data: Mapping[str, object], *, served: str,
+    data: Mapping[str, object], *, served: str, endpoint: str = INFILL_PATH,
 ) -> CodeInfillResponse:
-    """Read ``content`` from a llama.cpp-style ``/infill`` document.
+    """Read ``content`` from a ``/v1/infill`` or ``/infill`` document.
 
     ``served`` is the model the reply itself named, already verified by the
     caller; it is never filled in from the request.
     """
     content = data.get("content")
     if not isinstance(content, str):
-        raise DependencyUnavailable("sonder-inference returned an invalid /infill response")
+        raise DependencyUnavailable("sonder-inference returned an invalid %s response" % endpoint)
     stop_type = data.get("stop_type")
     return CodeInfillResponse(
         text=content,
         model=served,
         finish_reason=stop_type if isinstance(stop_type, str) and stop_type else None,
-        endpoint=INFILL_PATH,
+        endpoint=endpoint,
     )
 
 
 __all__ = [
-    "COMPLETIONS_PATH", "FIM_MARKERS", "INFILL_PATH", "build_completions_payload",
-    "build_infill_payload", "parse_completions_response", "parse_infill_response",
+    "COMPLETIONS_PATH", "FIM_MARKERS", "INFILL_PATH", "V1_INFILL_PATH",
+    "build_completions_payload", "build_infill_payload",
+    "parse_completions_response", "parse_infill_response",
     "suffix_unsupported",
 ]

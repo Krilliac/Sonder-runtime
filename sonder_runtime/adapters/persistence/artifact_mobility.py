@@ -1255,6 +1255,60 @@ class SQLiteArtifactMobilityJournal:
         except (TypeError, ValueError, sqlite3.Error):
             _fail("UNAVAILABLE")
 
+    def prune_expired_terminal_receipts(
+        self, source_owner_id: str, *, now: float, limit: int = 16
+    ) -> dict[str, int]:
+        """Prune expired terminal receipts while atomically preserving tombstones (Wave-8 #7)."""
+        owner = _owner(source_owner_id)
+        timestamp = _now(now)
+        if type(limit) is not int or not 1 <= limit <= 256:
+            _fail("INVALID_REQUEST")
+        try:
+            with self._connection() as connection:
+                self._ensure_owner(connection, owner)
+                placeholders = ",".join("?" for _ in TERMINAL_STATES)
+                sorted_states = sorted(TERMINAL_STATES)
+                rows = connection.execute(
+                    f"""SELECT operation_id, receipt_expires_at FROM mobility_operations
+                        WHERE source_owner_id=? AND state IN ({placeholders})
+                          AND receipt_expires_at<=?
+                        ORDER BY receipt_expires_at, operation_id LIMIT ?""",
+                    (owner, *sorted_states, timestamp, limit),
+                ).fetchall()
+                live_row = connection.execute(
+                    f"""SELECT COUNT(*) FROM mobility_operations
+                        WHERE source_owner_id=? AND state IN ({placeholders})
+                          AND receipt_expires_at>?""",
+                    (owner, *sorted_states, timestamp),
+                ).fetchone()
+                live_skipped = int(live_row[0]) if live_row is not None else 0
+        except MobilityJournalError:
+            raise
+        except (TypeError, ValueError, sqlite3.Error):
+            _fail("UNAVAILABLE")
+        expired_checked = 0
+        pruned_count = 0
+        for row in rows:
+            if float(row["receipt_expires_at"]) > timestamp:
+                live_skipped += 1
+                continue
+            expired_checked += 1
+            try:
+                self.prune_receipt_keep_tombstone(
+                    str(row["operation_id"]), owner, now=timestamp
+                )
+                pruned_count += 1
+            except MobilityJournalError as exc:
+                if exc.args and exc.args[0] == "RECEIPT_LIVE":
+                    live_skipped += 1
+                else:
+                    raise
+        return {
+            "expired_checked": expired_checked,
+            "pruned_count": pruned_count,
+            "live_skipped": live_skipped,
+        }
+
     def tombstone_exists(
         self, source_owner_id: str, destination_scope_id: str, operation_id: str
     ) -> bool:

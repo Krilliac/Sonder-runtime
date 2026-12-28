@@ -4,11 +4,18 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import date
 
+from sonder_runtime.adapters.memory_store import outcome_source_counts
 from sonder_runtime.adapters.playbook_telemetry import usage_report
 from sonder_runtime.domain.memory.playbooks import similarity
 
 MAX_AUDIT_ENTRIES = 256
 MAX_FINDINGS = 20
+
+
+def _has_outcomes(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcomes'"
+    ).fetchone() is not None
 
 
 def _canonical(text):
@@ -62,6 +69,7 @@ def report(store, *, conn=None, config=None, today=None, detect_conflicts=None):
         for group in duplicate_groups.values() if len(group) > 1
     ][:MAX_FINDINGS]
     usage = usage_report(conn) if conn is not None else {}
+    outcome_sources = outcome_source_counts(conn) if conn is not None and _has_outcomes(conn) else {}
     evidence = {(row["topic"], row["entry_id"]): row for row in usage.get("topics", [])}
     candidates = []
     for entry in entries:
@@ -92,6 +100,7 @@ def report(store, *, conn=None, config=None, today=None, detect_conflicts=None):
             for item in conflicts[:MAX_FINDINGS]
         ],
         "usage": usage,
+        "outcome_sources": outcome_sources,
     }
 
 

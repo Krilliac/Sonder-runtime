@@ -816,6 +816,58 @@ def index_repository(
     return result
 
 
+def rerank_symbols(
+    data: dict[str, Any],
+    query: str,
+    *,
+    top_k: int | None = None,
+) -> dict[str, Any]:
+    """Rerank already-authorized symbol rows using pure-CPU R3 hybrid RRF.
+
+    Leaves ``data`` untouched when ``query`` is empty. Shortlists at most 256
+    candidates and returns a shallow copy without logging raw query text.
+    """
+    cleaned = query.strip() if isinstance(query, str) else ""
+    if not cleaned:
+        return data
+    if top_k is None:
+        effective_top_k = 32
+    elif isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 256:
+        raise ValueError("top_k must be an integer within 1..256")
+    else:
+        effective_top_k = top_k
+    from ..domain.symbol_reranker import MAX_SHORTLIST, SymbolReranker
+
+    rows = list(data.get("symbols") or ())
+    if not rows:
+        out = dict(data)
+        out["rerank"] = {"arm": "R3_hybrid_rrf_bm25f_plus_q8", "top_k": effective_top_k, "candidates": 0}
+        return out
+    prepared = [
+        {
+            "id": f"{row.get('path', '')}:{row.get('line', 0)}:{row.get('column', 0)}:{row.get('name', '')}",
+            "name": str(row.get("name", "")),
+            "signature": str(row.get("signature", "")),
+            "path": str(row.get("path", "")),
+            "context": str(row.get("kind", "")),
+        }
+        for row in rows
+    ]
+    reranker = SymbolReranker(prepared, query=cleaned, max_candidates=MAX_SHORTLIST)
+    pool = reranker.pool(cleaned, MAX_SHORTLIST)
+    ranked_idx = reranker.rank_indices(
+        cleaned, arm=3, candidate_indices=pool, top_k=effective_top_k
+    )
+    out = dict(data)
+    out["symbols"] = [rows[idx] for idx in ranked_idx]
+    out["rerank"] = {
+        "arm": "R3_hybrid_rrf_bm25f_plus_q8",
+        "top_k": effective_top_k,
+        "candidates": len(pool),
+    }
+    return out
+
+
 def format_index(data: dict[str, Any]) -> str:
     """Render stable line-oriented output suitable for tool observations."""
     limits = data["limits"]
@@ -833,8 +885,13 @@ def format_index(data: dict[str, Any]) -> str:
             f"symbols={len(data['symbols'])} errors={len(data['errors'])}"
         ),
         f"  truncated: {'yes' if data['truncated'] else 'no'}{truncation}",
-        "symbols:",
     ]
+    rerank_meta = data.get("rerank")
+    if isinstance(rerank_meta, dict):
+        lines.append(
+            f"  rerank: {rerank_meta['arm']} (top_k={rerank_meta['top_k']}, candidates={rerank_meta['candidates']})"
+        )
+    lines.append("symbols:")
     if data["symbols"]:
         lines.extend(
             "{path}:{line}:{column} {kind} {name} [{language}]".format(**row)
@@ -866,5 +923,6 @@ __all__ = [
     "extract_regex_symbols",
     "format_index",
     "index_repository",
+    "rerank_symbols",
     "normalize_language",
 ]

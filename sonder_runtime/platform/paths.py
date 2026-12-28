@@ -403,17 +403,33 @@ def _migrate_legacy_memory_db(legacy: Path, target: Path) -> None:
     # legacy lease remains readable for mixed-version startup diagnostics.
     guard = target.with_name(".%s.legacy-migrate.guard" % target.name)
     hard_deadline = time.monotonic() + _LEGACY_DB_MIGRATION_HARD_CAP_SECONDS
+    unknown_holder_retried = False
     while True:
         stack = contextlib.ExitStack()
         try:
+            wait_budget = min(
+                _LEGACY_DB_MIGRATION_WAIT_SECONDS,
+                max(0.0, hard_deadline - time.monotonic()),
+            )
             stack.enter_context(exclusive_file_lock(
-                guard, timeout=_LEGACY_DB_MIGRATION_WAIT_SECONDS,
+                guard, timeout=wait_budget,
                 purpose="legacy memory database migration",
             ))
         except LockTimeout as exc:
             # A holder that is still alive is presumably still copying: keep
             # waiting (up to the hard cap) instead of failing the startup.
-            if time.monotonic() >= hard_deadline or not _guard_holder_alive(exc.holder):
+            # ``exc.holder`` is also transiently ``None`` between ``_try_lock``
+            # and ``_publish_owner`` or between ``_clear_owner`` and
+            # ``_unlock``; give one grace window per unattributed handoff.
+            if time.monotonic() >= hard_deadline:
+                raise
+            if exc.holder is None:
+                if unknown_holder_retried:
+                    raise
+                unknown_holder_retried = True
+                continue
+            unknown_holder_retried = False
+            if not _guard_holder_alive(exc.holder):
                 raise
             continue
         break

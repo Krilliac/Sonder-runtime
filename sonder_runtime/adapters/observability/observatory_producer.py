@@ -28,6 +28,7 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, cast
 
@@ -41,7 +42,7 @@ from ...application.ports.telemetry_feed import (
 from ...application.ports.telemetry_sink import TelemetryEvent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
 EVENT_SCHEMA = "sonder.observatory.event/1"
 DISCOVERY_SCHEMA = "sonder.telemetry.producer/1"
@@ -58,6 +59,145 @@ TRACE_PATH = "/v1/observability/trace"
 SAMPLING_LEVEL = "metrics"
 TEXT_CAPTURE = "none"
 VOCABULARIES = {"sonder.runtime.events": 1}
+
+MAX_SAFE_MONO_NS = (1 << 53) - 1  # 9_007_199_254_740_991 (IEEE-754 safe int)
+MAX_ATTR_DEPTH = 7  # top-level attributes dict + 7 levels <= Observatory max depth 8
+MAX_ATTR_ARRAY_LEN = 128
+MAX_ATTR_KEYS = 64
+MAX_ATTR_NODES = 240  # headroom below Observatory's MAX_ATTRIBUTE_NODES = 256
+MAX_ATTR_STRING_LEN = 1024
+
+
+_TASK_SCHEDULE_SUMMARY_SCHEMA = "sonder.task-schedule-summary.v1"
+_TASK_SCHEDULE_SUMMARY_FIELDS = frozenset({
+    "schema",
+    "ready_count",
+    "blocked_count",
+    "batch_count",
+    "max_fanout",
+    "schedule_digest",
+})
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def project_task_schedule_summary_v1(
+    summary: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Validate and project closed 6-field ``sonder.task-schedule-summary.v1`` (Seam 5)."""
+    if not isinstance(summary, Mapping):
+        return None
+    if set(summary.keys()) != _TASK_SCHEDULE_SUMMARY_FIELDS:
+        return None
+    if summary.get("schema") != _TASK_SCHEDULE_SUMMARY_SCHEMA:
+        return None
+    ready = summary.get("ready_count")
+    blocked = summary.get("blocked_count")
+    batches = summary.get("batch_count")
+    max_fanout = summary.get("max_fanout")
+    digest = summary.get("schedule_digest")
+    for val in (ready, blocked, batches, max_fanout):
+        if type(val) is not int or val < 0 or val > 10_000:
+            return None
+    if max_fanout == 0:
+        return None
+    if (
+        type(digest) is not str
+        or len(digest) != 64
+        or not _HEX_LOWER.issuperset(digest)
+    ):
+        return None
+    return {
+        "schema": _TASK_SCHEDULE_SUMMARY_SCHEMA,
+        "ready_count": ready,
+        "blocked_count": blocked,
+        "batch_count": batches,
+        "max_fanout": max_fanout,
+        "schedule_digest": digest,
+    }
+
+
+def clamp_attributes(attributes: Mapping[str, object]) -> dict[str, object]:
+    """Clamp event attributes to Observatory structural bounds without rejecting frames.
+
+    Counts every emitted container/scalar node *including* ``_truncated``
+    markers so the returned mapping never exceeds ``MAX_ATTR_NODES`` (<= 240,
+    safely below Observatory's 256 total-node ceiling).
+    """
+    truncated = False
+    # Reserve 1 node for the root attributes dict and 1 for an optional top-level _truncated bool.
+    budget = MAX_ATTR_NODES - 2
+    nodes = 0
+
+    def _visit(value: object, depth: int) -> object:
+        nonlocal truncated, nodes
+        if nodes >= budget:
+            truncated = True
+            return None
+        if value is None or isinstance(value, (bool, int, float)):
+            nodes += 1
+            return value
+        if isinstance(value, str):
+            nodes += 1
+            if len(value) > MAX_ATTR_STRING_LEN:
+                truncated = True
+                return value[: MAX_ATTR_STRING_LEN - 3] + "..."
+            return value
+        if isinstance(value, Mapping):
+            if depth >= MAX_ATTR_DEPTH:
+                truncated = True
+                # Only attach nested marker if budget allows both dict and bool node.
+                if nodes + 2 <= budget:
+                    nodes += 2
+                    return {"_truncated": True}
+                nodes += 1
+                return {}
+            nodes += 1
+            out: dict[str, object] = {}
+            for key, item in value.items():
+                if len(out) >= MAX_ATTR_KEYS or nodes >= budget:
+                    truncated = True
+                    break
+                sk = str(key)
+                if len(sk) > MAX_ATTR_STRING_LEN:
+                    truncated = True
+                    sk = sk[: MAX_ATTR_STRING_LEN - 3] + "..."
+                out[sk] = _visit(item, depth + 1)
+            return out
+        if isinstance(value, (list, tuple)):
+            if depth >= MAX_ATTR_DEPTH:
+                truncated = True
+                nodes += 1
+                return []
+            nodes += 1
+            if len(value) > MAX_ATTR_ARRAY_LEN:
+                truncated = True
+                slice_items = value[:MAX_ATTR_ARRAY_LEN]
+            else:
+                slice_items = value
+            arr: list[object] = []
+            for item in slice_items:
+                if nodes >= budget:
+                    truncated = True
+                    break
+                arr.append(_visit(item, depth + 1))
+            return arr
+        # Preserve non-JSON objects so json.dumps rejects and drops the event.
+        nodes += 1
+        return value
+
+    clamped: dict[str, object] = {}
+    for key, item in attributes.items():
+        if len(clamped) >= MAX_ATTR_KEYS - 1 or nodes >= budget:
+            truncated = True
+            break
+        sk = str(key)
+        if len(sk) > MAX_ATTR_STRING_LEN:
+            truncated = True
+            sk = sk[: MAX_ATTR_STRING_LEN - 3] + "..."
+        clamped[sk] = _visit(item, 1)
+    if truncated:
+        clamped["_truncated"] = True
+    return clamped
 
 
 def clamp_buffer(value: object) -> int:
@@ -195,6 +335,8 @@ class ObservatoryProducer:
         self._subscriber_dropped = 0
         self._subscribers: set[_Subscription] = set()
         self._reporting_drop = threading.local()
+        self._mono_origin: int | None = None
+        self._last_mono_ns: int = 0
 
     # -- identity ------------------------------------------------------------
 
@@ -233,7 +375,7 @@ class ObservatoryProducer:
             "task_id": event.task_id,
             "producer": self._producer_block,
             "sampling": {"level": SAMPLING_LEVEL, "sampled": True},
-            "attributes": dict(event.fields),
+            "attributes": clamp_attributes(event.fields),
         }
         text = json.dumps(body, separators=(",", ":"), allow_nan=False,
                           ensure_ascii=False)
@@ -257,15 +399,23 @@ class ObservatoryProducer:
         rest = body[1:]
         with self._cond:
             try:
-                mono_ns = int(self._monotonic_ns())
+                raw_mono = int(self._monotonic_ns())
             except Exception:
                 mono_ns = None
             else:
+                if self._mono_origin is None and (raw_mono < 0 or raw_mono > MAX_SAFE_MONO_NS // 2):
+                    self._mono_origin = raw_mono
+                if self._mono_origin is not None:
+                    rebased = raw_mono - self._mono_origin
+                    mono_ns = max(self._last_mono_ns, min(MAX_SAFE_MONO_NS, max(0, rebased)))
+                else:
+                    mono_ns = max(self._last_mono_ns, min(MAX_SAFE_MONO_NS, raw_mono))
+                self._last_mono_ns = mono_ns
                 sequence = self._next_sequence
                 self._next_sequence += 1
                 event_id = "%s-%d" % (self._instance_id, sequence)
                 line = '{"event_id":"%s","sequence":%d,"mono_ns":%d,%s' % (
-                    event_id, sequence, cast(int, mono_ns), rest,
+                    event_id, sequence, mono_ns, rest,
                 )
                 self._ring.append(FeedEvent(event_id, sequence, line))
                 if self._subscribers:
@@ -376,6 +526,251 @@ class ObservatoryProducer:
             "stats": dict(self.stats()),
         }
 
+    def emit_task_schedule_summary(
+        self,
+        summary: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Emit closed count-only 6-field ``attributes['task_schedule_summary']`` (Seam 5)."""
+        projected = project_task_schedule_summary_v1(summary)
+        if projected is None:
+            return False
+        event = TelemetryEvent(
+            event_code="task.schedule.summary",
+            occurred_at=self._clock(),
+            session_id=session_id,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            fields={"task_schedule_summary": projected},
+        )
+        self.emit(event)
+        return True
+
+    def emit_acceleration_status(
+        self,
+        report: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Emit scrubbed, content-free ``sonder.runtime.acceleration_status/1`` event."""
+        from ...application.observability.acceleration_status import (
+            ACCELERATION_STATUS_SCHEMA,
+            build_acceleration_status,
+        )
+        from ...application.observability.prediction_reprompt_status import (
+            normalize_kv_hint_inspect,
+            normalize_w2_tier_plan,
+        )
+
+        if not isinstance(report, Mapping) or report.get("schema") != ACCELERATION_STATUS_SCHEMA:
+            return False
+        expected_keys = {
+            "schema",
+            "headline",
+            "authorized_scope_ok",
+            "prewarm",
+            "scheduler",
+            "prepacker",
+            "sonder_inference",
+            "npu_diagnostics",
+            "pool_capabilities",
+        }
+        if set(report.keys()) != expected_keys:
+            return False
+        prewarm = report.get("prewarm")
+        if not isinstance(prewarm, Mapping):
+            return False
+        auth_ok = report.get("authorized_scope_ok")
+        if type(auth_ok) is not bool:
+            return False
+        if prewarm.get("status") == "unauthorized_scope" and (prewarm.get("authorized") is True or auth_ok):
+            return False
+        if auth_ok != (prewarm.get("authorized") is not False):
+            return False
+        scheduler = report.get("scheduler")
+        prepacker = report.get("prepacker")
+        si = report.get("sonder_inference")
+        if si is not None:
+            if not isinstance(si, Mapping):
+                return False
+            si_allowed = {
+                "available",
+                "w2_repack",
+                "cplm",
+                "speculative_distribution",
+                "kv_hint_inspect",
+                "w2_tier_plan",
+            }
+            if not set(si.keys()).issubset(si_allowed):
+                return False
+            if "kv_hint_inspect" in si and si.get("kv_hint_inspect") is not None:
+                if not auth_ok:
+                    return False
+                raw_si_insp = si.get("kv_hint_inspect")
+                if not isinstance(raw_si_insp, Mapping) or normalize_kv_hint_inspect(raw_si_insp) is None:
+                    return False
+            if "w2_tier_plan" in si and si.get("w2_tier_plan") is not None:
+                raw_si_plan = si.get("w2_tier_plan")
+                if not isinstance(raw_si_plan, Mapping) or normalize_w2_tier_plan(raw_si_plan) is None:
+                    return False
+        pool_raw = report.get("pool_capabilities")
+        npu_raw = report.get("npu_diagnostics")
+        pool_seq = tuple(str(x) for x in pool_raw[:16]) if isinstance(pool_raw, list) else ()
+        normalized = build_acceleration_status(
+            prewarm=prewarm,
+            scheduler=scheduler if isinstance(scheduler, Mapping) else None,
+            prepacker=prepacker if isinstance(prepacker, Mapping) else None,
+            sonder_inference=si if isinstance(si, Mapping) else None,
+            npu_diagnostics_line=str(npu_raw or ""),
+            pool_capability_lines=pool_seq,
+        )
+        event = TelemetryEvent(
+            event_code="runtime.acceleration.status",
+            occurred_at=self._clock(),
+            session_id=session_id,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            fields={"acceleration_status": normalized},
+            redaction_applied=True,
+        )
+        self.emit(event)
+        return True
+
+    def emit_prediction_reprompt_status(
+        self,
+        report: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Emit scrubbed, content-free ``sonder.runtime.prediction_reprompt_status/1`` event."""
+        from ...application.observability.prediction_reprompt_status import (
+            PREDICTION_REPROMPT_STATUS_SCHEMA,
+            build_prediction_reprompt_status,
+            normalize_kv_hint_inspect,
+            normalize_w2_tier_plan,
+        )
+
+        if not isinstance(report, Mapping) or report.get("schema") != PREDICTION_REPROMPT_STATUS_SCHEMA:
+            return False
+        expected_top = {
+            "schema",
+            "headline",
+            "authorized_scope_ok",
+            "prediction",
+            "kv_prefix_hook",
+            "reprompt_hooks",
+            "w2_bundle",
+        }
+        allowed_top = expected_top | {"kv_hint_inspect", "w2_tier_plan"}
+        report_keys = set(report.keys())
+        if not expected_top.issubset(report_keys) or not report_keys.issubset(allowed_top):
+            return False
+        auth_ok = report.get("authorized_scope_ok")
+        if type(auth_ok) is not bool:
+            return False
+        norm_kv_inspect: dict[str, object] | None = None
+        if "kv_hint_inspect" in report and report.get("kv_hint_inspect") is not None:
+            if not auth_ok:
+                return False
+            raw_insp = report.get("kv_hint_inspect")
+            if not isinstance(raw_insp, Mapping):
+                return False
+            norm_kv_inspect = normalize_kv_hint_inspect(raw_insp)
+            if norm_kv_inspect is None:
+                return False
+        norm_w2_plan: dict[str, object] | None = None
+        if "w2_tier_plan" in report and report.get("w2_tier_plan") is not None:
+            raw_plan = report.get("w2_tier_plan")
+            if not isinstance(raw_plan, Mapping):
+                return False
+            norm_w2_plan = normalize_w2_tier_plan(raw_plan)
+            if norm_w2_plan is None:
+                return False
+        pred = report.get("prediction")
+        kv = report.get("kv_prefix_hook")
+        rp = report.get("reprompt_hooks")
+        w2 = report.get("w2_bundle")
+        expected_pred = {
+            "status",
+            "authorized",
+            "p6_passive_enabled",
+            "total_observations",
+            "top1_hits",
+            "top1_misses",
+            "stale_revokes",
+            "hit_rate",
+            "p4_armed",
+            "p4_wilson_lcb",
+        }
+        expected_kv = {
+            "status",
+            "lease_state",
+            "active_generation",
+            "revocations_emitted",
+            "revocations_http_200",
+            "revocations_failed",
+            "last_revoke_generation",
+            "fdr_upper_bound",
+            "scope_sha256_prefix",
+        }
+        expected_rp = {
+            "status",
+            "active_watches",
+            "pending_wakeups",
+            "delivered_wakeups",
+            "expired_watches",
+            "task_dag_nodes",
+            "recipe_count",
+            "dispatched_hooks",
+        }
+        expected_w2 = {
+            "status",
+            "schema",
+            "format",
+            "blocks",
+            "had32_groups",
+            "wire_bytes",
+            "execution_tier",
+        }
+        if not isinstance(pred, Mapping) or set(pred.keys()) != expected_pred:
+            return False
+        if not isinstance(kv, Mapping) or set(kv.keys()) != expected_kv:
+            return False
+        if not isinstance(rp, Mapping) or set(rp.keys()) != expected_rp:
+            return False
+        if w2 is not None and (not isinstance(w2, Mapping) or set(w2.keys()) != expected_w2):
+            return False
+        if type(pred.get("authorized")) is not bool or pred.get("authorized") is not auth_ok:
+            return False
+        normalized = build_prediction_reprompt_status(
+            authorized_scope_ok=auth_ok,
+            prediction=pred,
+            kv_prefix_hook=kv,
+            reprompt_hooks=rp,
+            w2_bundle=w2,
+            headline=str(report.get("headline") or ""),
+            kv_hint_inspect=norm_kv_inspect,
+            w2_tier_plan=norm_w2_plan,
+        )
+        event = TelemetryEvent(
+            event_code="runtime.prediction_reprompt.status",
+            occurred_at=self._clock(),
+            session_id=session_id,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            fields={"prediction_reprompt_status": normalized},
+            redaction_applied=True,
+        )
+        self.emit(event)
+        return True
+
     def close_subscribers(self) -> None:
         """Close every open subscription (drain/shutdown); new ones still work.
 
@@ -407,5 +802,6 @@ __all__ = [
     "PRODUCER_NAME",
     "clamp_buffer",
     "parse_event_id",
+    "project_task_schedule_summary_v1",
     "rfc3339_millis",
 ]

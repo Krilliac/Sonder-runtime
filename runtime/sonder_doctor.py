@@ -290,6 +290,7 @@ def schema_epoch_check(config=None):
                 "status": STATUS_FAIL,
                 "detail": "future schema epoch in %s; this build cannot run it"
                 % ", ".join(future),
+                "hint": "upgrade sonder-runtime to match the database schema epoch",
             }
         missing = sorted(name for name, epoch in epochs.items() if epoch != EPOCH)
         if missing:
@@ -300,6 +301,7 @@ def schema_epoch_check(config=None):
                     "start -- run `python -m sonder_runtime migrate "
                     "--adopt-epoch2`" % (EPOCH, ", ".join(missing))
                 ),
+                "hint": "python -m sonder_runtime migrate --adopt-epoch2",
             }
         return {
             "status": STATUS_OK,
@@ -325,6 +327,7 @@ def _check_runtime_policy() -> dict:
             "status": STATUS_WARN,
             "detail": "policy error, safe defaults active: %s"
             % policy["error"],
+            "hint": "inspect runtime_policy.json syntax and schema",
         }
     return {
         "status": STATUS_OK,
@@ -370,6 +373,7 @@ def schema_check(config=None):
                 "detail": "%d store(s); pending migrations=%d" % (
                     len(records), pending
                 ),
+                "hint": "python -m sonder_runtime migrate",
             }
         return {
             "status": STATUS_OK,
@@ -423,7 +427,11 @@ def backup_check(config=None, *, max_age_hours: float = 48.0):
             return _skip("backup history unavailable (%s)" % exc.__class__.__name__)
 
         if row is None:
-            return {"status": STATUS_WARN, "detail": "no backups have been created yet"}
+            return {
+                "status": STATUS_WARN,
+                "detail": "no backups have been created yet",
+                "hint": "python -m sonder_runtime backup create",
+            }
         backup_id, completed_at_utc, run_status, error_code = row
         if run_status == "running":
             return {
@@ -434,7 +442,11 @@ def backup_check(config=None, *, max_age_hours: float = 48.0):
             detail = "latest backup %s: %s" % (backup_id, run_status)
             if error_code:
                 detail += " (%s)" % error_code
-            return {"status": STATUS_FAIL, "detail": detail}
+            return {
+                "status": STATUS_FAIL,
+                "detail": detail,
+                "hint": "python -m sonder_runtime backup list",
+            }
         try:
             import calendar
             import time
@@ -453,6 +465,7 @@ def backup_check(config=None, *, max_age_hours: float = 48.0):
                 "status": STATUS_WARN,
                 "detail": "latest verified backup is %.1fh old (limit %.0fh)"
                 % (age_hours, max_age_hours),
+                "hint": "python -m sonder_runtime backup create",
             }
         return {
             "status": STATUS_OK,
@@ -504,7 +517,11 @@ def _check_ollama(*, timeout: float = 5.0, config=None) -> dict:
     host = urlsplit(url).hostname or ""
     bundle_error = _bind_ollama_ca_bundle(config, ollama_endpoint)
     if bundle_error is not None and urlsplit(url).scheme == "https":
-        return {"status": STATUS_FAIL, "detail": "%s: %s" % (host, bundle_error)}
+        return {
+            "status": STATUS_FAIL,
+            "detail": "%s: %s" % (host, bundle_error),
+            "hint": "verify [inference].ca_bundle points to a readable PEM file",
+        }
     health_url = url.rstrip("/") + "/v1/sonder/health"
     try:
         from sonder_runtime.adapters.inference.sonder_inference_gateway import (
@@ -527,18 +544,24 @@ def _check_ollama(*, timeout: float = 5.0, config=None) -> dict:
                 return {
                     "status": STATUS_FAIL,
                     "detail": "%s: HTTP %s state=%s" % (host, response.status, state or "unknown"),
+                    "hint": "inspect sonder-infer health and auth configuration",
                 }
             if not models:
                 return {
                     "status": STATUS_WARN,
                     "detail": "%s: Sonder Inference ready, no models registered" % host,
+                    "hint": "load or register a model in sonder-infer before sending requests",
                 }
             return {
                 "status": STATUS_OK,
                 "detail": "%s: Sonder Inference ready (%d models)" % (host, models),
             }
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return {"status": STATUS_FAIL, "detail": "%s: %s" % (host, exc)}
+        return {
+            "status": STATUS_FAIL,
+            "detail": "%s: %s" % (host, exc),
+            "hint": "start `sonder-infer serve` or check [inference].url",
+        }
 
 
 def _check_ollama_workers(*, timeout: float = 5.0, config=None) -> dict:
@@ -590,7 +613,13 @@ def _check_ollama_workers(*, timeout: float = 5.0, config=None) -> dict:
                     up.append("%s: %d models" % (host, models))
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 down.append("%s (%s)" % (host, exc))
-        return _summarize_worker_probe(up, down, len(static_workers))
+        res = _summarize_worker_probe(up, down, len(static_workers))
+        if res.get("status") in (STATUS_FAIL, STATUS_WARN) and "hint" not in res:
+            res = {
+                **res,
+                "hint": "check unreachable worker endpoint(s) and start unavailable sonder-infer workers",
+            }
+        return res
     try:
         from sonder_runtime.adapters.inference.sonder_inference_gateway import (
             SonderInferenceGateway,
@@ -609,7 +638,13 @@ def _check_ollama_workers(*, timeout: float = 5.0, config=None) -> dict:
         "%s (%s)" % (w.get("base_url") or "?", w.get("state") or "unavailable")
         for w in workers if isinstance(w, dict) and w.get("state") != "ready"
     ]
-    return _summarize_worker_probe(up, down, len(workers))
+    res = _summarize_worker_probe(up, down, len(workers))
+    if res.get("status") in (STATUS_FAIL, STATUS_WARN) and "hint" not in res:
+        res = {
+            **res,
+            "hint": "check unreachable worker endpoint(s) and start unavailable sonder-infer workers",
+        }
+    return res
 
 
 def _check_ollama_residency(*, timeout: float = 5.0, config=None) -> dict:
@@ -716,7 +751,11 @@ def _check_embeddings(*, timeout: float = 5.0, config=None) -> dict:
     try:
         route = embeddings.embedding_route(primary)
     except ValueError as exc:
-        return {"status": STATUS_FAIL, "detail": "embedding endpoint invalid: %s" % exc}
+        return {
+            "status": STATUS_FAIL,
+            "detail": "embedding endpoint invalid: %s" % exc,
+            "hint": "fix SONDER_EMBED_BASE_URL or [inference].url",
+        }
     model = route["model"]
 
     def installed(origin: str) -> tuple[bool | None, str]:
@@ -742,6 +781,7 @@ def _check_embeddings(*, timeout: float = 5.0, config=None) -> dict:
         return {
             "status": STATUS_WARN,
             "detail": "embeddings (%s): %s; memory recall degrades to lexical" % (where, detail),
+            "hint": "load %s on the %s embedding endpoint or set SONDER_EMBED_MODEL" % (model, where),
         }
     return {
         "status": STATUS_OK,
@@ -759,6 +799,7 @@ def _inference_binding(env=None):
         return None, {
             "status": STATUS_FAIL,
             "detail": "invalid provider bindings: %s" % exc,
+            "hint": "fix SONDER_MODEL_BACKEND, SONDER_EMBEDDING_PROVIDER, SONDER_<TIER>_PROVIDER, or SONDER_INFERENCE_FALLBACK and re-run `python -m sonder_runtime doctor`",
         }
 
 
@@ -1124,6 +1165,7 @@ def _check_sonder_inference(*, env=None, gateway=None) -> dict:
                 "status": STATUS_WARN,
                 "detail": detail + " -- MOCK backend: synthetic output, not a "
                 "quality or performance signal",
+                "hint": "configure a real backend in sonder-infer for non-mock output",
             }
         return {"status": STATUS_OK, "detail": detail}
     if readiness.kind == "overloaded":
@@ -1131,6 +1173,7 @@ def _check_sonder_inference(*, env=None, gateway=None) -> dict:
             "status": STATUS_WARN,
             "detail": detail + " -- requests are refused as over capacity "
             "until load drops",
+            "hint": "wait for active requests to drain or inspect sonder-infer load",
         }
     if readiness.kind == "unreachable":
         if fallback is not None:
@@ -1138,15 +1181,18 @@ def _check_sonder_inference(*, env=None, gateway=None) -> dict:
                 "status": STATUS_WARN,
                 "detail": detail + " -- requests it never receives fall back to %s"
                 % fallback,
+                "hint": "sonder-infer serve",
             }
         return {
             "status": STATUS_FAIL,
             "detail": detail + " -- start `sonder-infer serve`",
+            "hint": "sonder-infer serve",
         }
     return {
         "status": STATUS_FAIL,
         "detail": detail + " -- every request fails until this is fixed; "
         "the fallback does not apply",
+        "hint": "python -m sonder_runtime config",
     }
 
 
@@ -1203,7 +1249,11 @@ def _check_sonder_inference_gpu(*, env=None) -> dict:
         return _skip("no tier is bound to sonder_inference")
     report = gpu_residency.gpu_sharing_report(source, bindings, inference_local=local)
     if report["findings"]:
-        return {"status": STATUS_WARN, "detail": "; ".join(report["findings"])}
+        return {
+            "status": STATUS_WARN,
+            "detail": "; ".join(report["findings"]),
+            "hint": "set OLLAMA_LLM_LIBRARY=cpu or move embeddings to SONDER_EMBED_BASE_URL",
+        }
     if report["note"]:
         return {"status": STATUS_OK, "detail": report["note"]}
     return {"status": STATUS_OK, "detail": "no other local model is configured to share the GPU"}
@@ -1306,13 +1356,16 @@ def storage_checks(
             if mismatch or any(r["warnings"] for r in records)
             else STATUS_OK
         )
-        return {
+        result = {
             "status": status,
             "detail": "%s [%s]" % (
                 " | ".join(sonder_storage.summarize(r) for r in records),
                 "; ".join(notes),
             ),
         }
+        if mismatch:
+            result["hint"] = "align OLLAMA_MODELS with the daemon model root"
+        return result
 
     return [("storage_state", state_check), ("storage_models", models_check)]
 
@@ -1332,6 +1385,421 @@ def ollama_checks(config) -> list[tuple[str, CheckCallable]]:
     ]
 
 
+def check_cplm_sidecar(*, config=None, env=None, redactor=None) -> dict[str, str]:
+    """Read-only header-only Orrery/CPLM sidecar readiness check."""
+    from sonder_runtime.adapters.inference.cplm_sidecar import (
+        check_cplm_sidecar as _check_cplm_sidecar_impl,
+    )
+
+    return _check_cplm_sidecar_impl(config=config, env=env, redactor=redactor)
+
+
+def cplm_sidecar_check(config=None, *, env=None, redactor=None):
+    """Bind the read-only CPLM sidecar check to one config/env/redactor."""
+    return lambda: check_cplm_sidecar(config=config, env=env, redactor=redactor)
+
+
+def check_durable_repair(*, config=None) -> dict[str, object]:
+    """Read-only projection of unsettled durable jobs awaiting operator review."""
+    from pathlib import Path
+
+    from sonder_runtime.bootstrap.operator_ux import (
+        OperatorError,
+        read_quiescent_recovery_observations,
+    )
+    from sonder_runtime.platform import paths as runtime_paths
+
+    home = Path(config.state.home) if config is not None and getattr(getattr(config, "state", None), "home", None) else runtime_paths.default_home()
+    try:
+        decisions, truncated = read_quiescent_recovery_observations(home)
+    except OperatorError as exc:
+        return {
+            "status": STATUS_WARN,
+            "summary": f"durable repair preview unavailable ({exc.code})",
+            "pending_count": 0,
+            "truncated": False,
+        }
+    actionable = [
+        item for item in decisions
+        if item.action.value not in {"keep", "skip"}
+    ]
+    status = STATUS_WARN if actionable else STATUS_OK
+    summary = (
+        f"{len(actionable)} record(s) awaiting recovery review"
+        if actionable
+        else "no durable repairs pending"
+    )
+    return {
+        "status": status,
+        "summary": summary,
+        "pending_count": len(actionable),
+        "truncated": truncated,
+    }
+
+
+def durable_repair_check(config=None) -> CheckCallable:
+    """Bind the read-only durable repair preview check to one config."""
+    return lambda: check_durable_repair(config=config)
+
+
+def _check_external_mcp(*, config=None, opt_in: bool = False, raw_servers=None) -> dict:
+    """Opt-in external MCP manifest inspection exposing only ``safe_manifest()``."""
+    cfg = config if config is not None else _load_config_or_none()
+    effective_opt_in = bool(opt_in)
+    servers = raw_servers
+    if cfg is not None:
+        mcp_cfg = getattr(cfg, "external_mcp", None)
+        if mcp_cfg is not None:
+            if not effective_opt_in and getattr(mcp_cfg, "enabled", False) is True:
+                effective_opt_in = True
+            if servers is None:
+                servers = getattr(mcp_cfg, "servers", None)
+    if not effective_opt_in:
+        return _skip("external MCP discovery disabled (opt-in required)")
+    try:
+        from sonder_runtime.adapters.external_mcp import inspect_external_mcp_manifests
+        report = inspect_external_mcp_manifests(servers, opt_in=True)
+    except Exception as exc:
+        return _skip("external MCP discovery unavailable (%s)" % type(exc).__name__)
+    server_count = len(report.get("servers") or ())
+    tool_count = sum(len(s.get("tools") or ()) for s in (report.get("servers") or ()))
+    rejected = int(report.get("rejected_count") or 0)
+    if rejected:
+        return {
+            "status": STATUS_WARN,
+            "detail": (
+                "%d approved server(s) (%d tool(s)); %d unapproved/invalid entry(s) rejected"
+                % (server_count, tool_count, rejected)
+            ),
+        }
+    return {
+        "status": STATUS_OK,
+        "detail": "%d approved server(s), %d tool(s) (safe_manifest only)" % (server_count, tool_count),
+    }
+
+
+def external_mcp_check(config=None, *, opt_in: bool = False, raw_servers=None) -> CheckCallable:
+    return lambda: _check_external_mcp(config=config, opt_in=opt_in, raw_servers=raw_servers)
+
+
+def _scrub_control_chars(value: object) -> str:
+    """Remove control, format, and Unicode line/paragraph separator chars (F09)."""
+    import unicodedata
+
+    text = str(value if value is not None else "")
+    if text.isascii() and text.isprintable():
+        return text
+    return "".join(
+        ch
+        for ch in text
+        if ch != "\u034f" and unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+    )
+
+
+def _format_gpu_entry(device: Mapping[str, object]) -> str:
+    """Format one discovered discrete or UMA iGPU entry for human output."""
+    role = "UMA iGPU" if device.get("is_uma") or device.get("is_integrated") else "dGPU"
+    name = _scrub_control_chars(device.get("name") or "GPU")
+    tags: list[str] = []
+    pci_id = _scrub_control_chars(device.get("pci_id") or "")
+    if pci_id:
+        tags.append(pci_id)
+    gfx_target = _scrub_control_chars(device.get("gfx_target") or "")
+    if gfx_target:
+        tags.append(gfx_target)
+    cu_count = device.get("cu_count")
+    if isinstance(cu_count, int) and not isinstance(cu_count, bool) and cu_count > 0:
+        tags.append(f"{cu_count} CU")
+    vram_gb = device.get("vram_gb")
+    gtt_gb = device.get("gtt_gb")
+    has_vram = isinstance(vram_gb, (int, float)) and not isinstance(vram_gb, bool)
+    has_gtt = isinstance(gtt_gb, (int, float)) and not isinstance(gtt_gb, bool)
+    if device.get("is_uma") or device.get("is_integrated"):
+        if has_vram and has_gtt:
+            tags.append(f"{vram_gb:.1f} GiB carveout / {gtt_gb:.1f} GiB GTT")
+        elif has_vram:
+            tags.append(f"{vram_gb:.1f} GiB carveout")
+        elif has_gtt:
+            tags.append(f"{gtt_gb:.1f} GiB GTT")
+    elif has_vram:
+        tags.append(f"{vram_gb:.1f} GiB VRAM")
+    suffix = f" [{', '.join(tags)}]" if tags else ""
+    return f"{role} {name}{suffix}"
+
+
+def gpu_inventory_payload(*, discover_fn=None) -> dict[str, object]:
+    """Return passive GPU inventory. Worker admission is broker-owned."""
+    if discover_fn is None:
+        from sonder_runtime.adapters.accelerators.gpu_probe import discover_gpus
+
+        raw_devices = tuple(discover_gpus(enrich_nvidia=False) or ())
+    else:
+        raw_devices = tuple(discover_fn() or ())
+    devices: list[dict[str, object]] = []
+    for raw in raw_devices:
+        mapping = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
+        devices.append({
+            "vendor": _scrub_control_chars(mapping.get("vendor") or "other"),
+            "name": _scrub_control_chars(mapping.get("name") or "GPU"),
+            "pci_id": _scrub_control_chars(mapping.get("pci_id") or ""),
+            "driver": _scrub_control_chars(mapping.get("driver") or ""),
+            "gfx_target": _scrub_control_chars(mapping.get("gfx_target") or ""),
+            "is_integrated": bool(mapping.get("is_integrated")),
+            "is_uma": bool(mapping.get("is_uma")),
+            "vram_bytes": mapping.get("vram_bytes"),
+            "vram_gb": mapping.get("vram_gb"),
+            "gtt_bytes": mapping.get("gtt_bytes"),
+            "gtt_gb": mapping.get("gtt_gb"),
+            "cu_count": mapping.get("cu_count"),
+            "drm_card": _scrub_control_chars(mapping.get("drm_card") or ""),
+            "render_node": _scrub_control_chars(mapping.get("render_node") or ""),
+            "probe": _scrub_control_chars(mapping.get("probe") or ""),
+        })
+    discrete_count = sum(1 for d in devices if not d["is_integrated"])
+    uma_count = sum(1 for d in devices if d["is_integrated"] or d["is_uma"])
+    if devices:
+        summary = f"{len(devices)} GPU(s): " + "; ".join(
+            _format_gpu_entry(d) for d in devices
+        )
+    else:
+        summary = "no discrete or integrated GPUs detected (CPU-only host)"
+    import os
+
+    igpu_activation: dict[str, object] = {"admitted": False, "reason": "inventory_only"}
+    if uma_count > 0 and os.name == "posix" and os.path.isdir("/sys/class/drm") and os.path.isdir("/proc"):
+        try:
+            from sonder_runtime.adapters.accelerators.igpu_isolation_guard import (
+                detect_kfd_shared_render_locks,
+            )
+
+            lock_scan = detect_kfd_shared_render_locks("/proc", "/sys/class/drm")
+            igpu_activation = {
+                "admitted": False,
+                "kfd_training_lock_active": bool(lock_scan.get("blocked")),
+                "reason": "kfd_or_render_lock_active" if lock_scan.get("blocked") else "inventory_only",
+            }
+        except Exception:  # noqa: BLE001 - doctor remains passive on unexpected scan error
+            igpu_activation = {"admitted": False, "reason": "scan_unavailable"}
+    return {
+        "schema": "sonder.gpu-inventory.v1",
+        "count": len(devices),
+        "discrete_count": discrete_count,
+        "uma_igpu_count": uma_count,
+        "igpu_activation": igpu_activation,
+        "devices": devices,
+        "summary": _scrub_control_chars(summary),
+    }
+
+
+def format_gpu_inventory(payload: Mapping[str, object]) -> str:
+    """Render a zero-VRAM GPU inventory payload as plain scrubbed lines."""
+    summary = _scrub_control_chars(payload.get("summary") or "no GPU data")
+    lines = [f"gpu inventory: {summary}"]
+    devices = payload.get("devices")
+    if isinstance(devices, list):
+        for device in devices:
+            if isinstance(device, Mapping):
+                lines.append("  - " + _format_gpu_entry(device))
+    return "\n".join(lines)
+
+
+def check_gpu_inventory(*, discover_fn=None) -> dict[str, object]:
+    """Read-only zero-VRAM check surfacing discrete and UMA iGPU capacity."""
+    try:
+        payload = gpu_inventory_payload(discover_fn=discover_fn)
+    except Exception as exc:  # noqa: BLE001 - optional diagnostics never break doctor
+        return _skip(f"gpu inventory unavailable ({exc.__class__.__name__})")
+    status = STATUS_OK if int(payload["count"]) > 0 else STATUS_SKIPPED
+    return {
+        "status": status,
+        "detail": str(payload["summary"]),
+        "gpu_inventory": payload,
+    }
+
+
+def gpu_inventory_check(*, discover_fn=None) -> CheckCallable:
+    """Bind the read-only zero-VRAM GPU inventory check."""
+    return lambda: check_gpu_inventory(discover_fn=discover_fn)
+
+
+def ollama_pool_operator_summary(
+    pool,
+    *,
+    config=None,
+    refresh_inventory: bool = False,
+    timeout: float = 3.0,
+) -> dict:
+    """Render ``OllamaWorkerPool.operator_status_lines()`` with opt-in inventory refresh."""
+    cfg = config if config is not None else _load_config_or_none()
+    from sonder_runtime.bootstrap.operator_surfaces import default_scrubber, scrub_refresh_results
+    scrub = default_scrubber(config=cfg)
+    refresh_results: dict | None = None
+    refresh_error = ""
+    if refresh_inventory:
+        try:
+            import json
+            from sonder_runtime.adapters.inference import ollama_pool
+            bounded_timeout = max(0.5, min(float(timeout or 3.0), 10.0))
+
+            def _fetch_tags(origin: str):
+                with ollama_pool.admitted_get(
+                    pool, origin, "/v1/models", timeout=bounded_timeout,
+                ) as resp:
+                    return json.loads(resp.read(1_048_576).decode("utf-8"))
+
+            refresh_results = scrub_refresh_results(
+                pool.refresh_inventory(_fetch_tags), config=cfg,
+            )
+        except Exception as exc:
+            refresh_error = scrub(type(exc).__name__)
+    lines = tuple(scrub(line) for line in pool.operator_status_lines())
+    return {
+        "lines": lines,
+        "refresh_results": refresh_results,
+        "refresh_error": refresh_error,
+    }
+
+
+def npu_diagnostics_summary(*, state=None) -> str:
+    """Return a bounded, non-probing NPU diagnostics line (Wave-11 Orphan #1)."""
+    from sonder_runtime.bootstrap.acceleration_status import build_npu_diagnostics_line
+
+    return build_npu_diagnostics_line(state)
+
+
+def protected_roots_summary() -> dict[str, object]:
+    """Return a content-free protected project-root count summary (Wave-12 Orphan #3)."""
+    from sonder_runtime.adapters.filesystem.file_ops import protected_roots_status
+
+    return protected_roots_status()
+
+
+def _check_protected_roots() -> dict[str, object]:
+    summary = protected_roots_summary()
+    return {
+        "status": STATUS_OK,
+        "detail": f"{summary['protected_root_count']} protected project root(s) configured",
+        "protected_root_count": summary["protected_root_count"],
+        "configured": summary["configured"],
+    }
+
+
+def acceleration_status_summary(
+    *,
+    reprompt_service=None,
+    authorized_scope=None,
+    prepacker=None,
+    scheduler=None,
+    health_snapshot=None,
+    gateway=None,
+    pool=None,
+    npu_state=None,
+    training_active=None,
+) -> dict[str, object]:
+    """Build a strictly non-probing, content-free acceleration status report."""
+    from sonder_runtime.bootstrap.acceleration_status import collect_acceleration_status
+
+    return collect_acceleration_status(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        prepacker=prepacker,
+        scheduler=scheduler,
+        health_snapshot=health_snapshot,
+        gateway=gateway,
+        pool=pool,
+        npu_state=npu_state,
+        training_active=training_active,
+    )
+
+
+def prediction_reprompt_status_summary(
+    *,
+    reprompt_service=None,
+    authorized_scope=None,
+    next_prompt_service=None,
+    calibration_gate=None,
+    gateway=None,
+    sidecar_meta=None,
+    sidecar_path=None,
+    allowed_root=None,
+    igpu_available=False,
+    training_active=True,
+    observatory_producer=None,
+) -> dict[str, object]:
+    """Build a strictly non-probing, content-free prediction/RePrompt status report."""
+    from sonder_runtime.bootstrap.prediction_reprompt_status import (
+        collect_prediction_reprompt_status,
+    )
+
+    return collect_prediction_reprompt_status(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        next_prompt_service=next_prompt_service,
+        calibration_gate=calibration_gate,
+        gateway=gateway,
+        sidecar_meta=sidecar_meta,
+        sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
+        igpu_available=igpu_available,
+        training_active=training_active,
+        observatory_producer=observatory_producer,
+    )
+
+
+def reprompt_prediction_doctor_summary(
+    *,
+    reprompt_service=None,
+    authorized_scope=None,
+    next_prompt_service=None,
+    calibration_gate=None,
+    gateway=None,
+    owner=None,
+    sidecar_meta=None,
+    sidecar_path=None,
+    allowed_root=None,
+    igpu_available=False,
+    training_active=True,
+    kv_hint_inspect=None,
+    w2_tier_plan=None,
+) -> dict[str, object]:
+    """Build a unified read-only, content-free RePrompt/Prediction doctor summary."""
+    from sonder_runtime.bootstrap.doctor_checks import (
+        reprompt_prediction_doctor_summary as _build_doctor_summary,
+    )
+
+    return _build_doctor_summary(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        next_prompt_service=next_prompt_service,
+        calibration_gate=calibration_gate,
+        gateway=gateway,
+        owner=owner,
+        sidecar_meta=sidecar_meta,
+        sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
+        igpu_available=igpu_available,
+        training_active=training_active,
+        kv_hint_inspect=kv_hint_inspect,
+        w2_tier_plan=w2_tier_plan,
+    )
+
+
+def build_grant_coverage_summary(
+    grants,
+    token: str,
+    principal_id: str,
+    build_plan,
+) -> dict[str, object]:
+    """Read-only preflight check reporting whether ``build_plan`` is covered by ``grants``."""
+    from sonder_runtime.bootstrap.build_tools import check_child_build_plan_coverage
+
+    covered = check_child_build_plan_coverage(grants, token, principal_id, build_plan)
+    return {
+        "covered": covered,
+        "has_grant_registry": grants is not None,
+    }
+
+
 def default_checks() -> list[tuple[str, CheckCallable]]:
     """The ordered, read-only checks used when no registry is injected.
 
@@ -1345,6 +1813,7 @@ def default_checks() -> list[tuple[str, CheckCallable]]:
         ("schemas", schema_check()),
         ("schema_epoch", schema_epoch_check()),
         ("backup", backup_check()),
+        ("durable_repair", durable_repair_check()),
         ("self_heal", _check_self_heal),
         ("memory_quality", _check_memory_quality),
         ("runtime_policy", _check_runtime_policy),
@@ -1352,17 +1821,47 @@ def default_checks() -> list[tuple[str, CheckCallable]]:
         ("ollama_workers", _check_ollama_workers),
         ("ollama_residency", _check_ollama_residency),
         ("embeddings", _check_embeddings),
+        ("cplm_sidecar", cplm_sidecar_check()),
+        ("external_mcp", external_mcp_check()),
         ("sonder_inference", _check_sonder_inference),
         ("sonder_inference_scope", _check_sonder_inference_scope),
         ("sonder_inference_gpu", _check_sonder_inference_gpu),
     ]
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Thin read-only CLI entry point for ``python runtime/sonder_doctor.py``."""
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Read-only Sonder runtime health report")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
+    args = parser.parse_args(argv)
+    report = run_doctor()
+    try:
+        roots_sum = protected_roots_summary()
+    except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
+        roots_sum = None
+    if roots_sum is not None:
+        report = {**report, "protected_roots": roots_sum}
+    try:
+        gpu_inv = gpu_inventory_payload()
+    except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
+        gpu_inv = None
+    if gpu_inv is not None:
+        report = {**report, "gpu_inventory": gpu_inv}
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True))
+    else:
+        print(render_report(report))
+        if gpu_inv is not None:
+            print(format_gpu_inventory(gpu_inv))
+    # Exit non-zero when the consolidated health is failing so scripts and
+    # CI can gate on it; a warn state is informational and still exits 0.
+    return 1 if report.get("overall") == STATUS_FAIL else 0
+
+
 if __name__ == "__main__":  # pragma: no cover - thin CLI wrapper
     import sys
 
-    _report = run_doctor()
-    print(render_report(_report))
-    # Exit non-zero when the consolidated health is failing so scripts and
-    # CI can gate on it; a warn state is informational and still exits 0.
-    sys.exit(1 if _report.get("overall") == STATUS_FAIL else 0)
+    sys.exit(main())

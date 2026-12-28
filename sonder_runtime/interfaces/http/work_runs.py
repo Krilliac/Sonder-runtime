@@ -626,6 +626,18 @@ class WorkRunner:
         with self._lock:
             return sum(1 for run in self._runs.values() if not run.parked)
 
+    def capacity_snapshot(self) -> dict[str, int]:
+        """Return live routed-work capacity separating active slots from parked runs."""
+        running = self.running_count()
+        in_use = self.slots_in_use()
+        return {
+            "running_count": running,
+            "slots_in_use": in_use,
+            "parked_on_approval": max(0, running - in_use),
+            "max_running": self.max_running,
+            "max_live": self.max_live,
+        }
+
     def run(self, principal: str, call: Callable[[], object], *,
             classify: Callable[[object], tuple[str, str]],
             thread_wrapper: Callable[[Callable[[], None]], Callable[[], None]] | None = None,

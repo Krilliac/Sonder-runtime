@@ -305,13 +305,17 @@ def test_stream_keyword_without_eol_never_reports_clean(project, after_keyword):
     assert "stream_keyword_without_eol" in result["incomplete_reasons"]
 
 
-@pytest.mark.parametrize("separator", [
-    b" " * 9000,
-    b"\x00" * 9000,
-    b"\n" * 9000 + b" ",
-    b" %c\n ",
-    b"\n%c\n\t",
-])
+@pytest.mark.parametrize(
+    "separator",
+    [
+        b" " * 9000,
+        b"\x00" * 9000,
+        b"\n" * 9000 + b" ",
+        b" %c\n ",
+        b"\n%c\n\t",
+    ],
+    ids=["spaces_9k", "nuls_9k", "newlines_9k", "comment_inline", "comment_tab"],
+)
 def test_stream_keyword_without_locatable_dictionary_is_not_dropped(project, separator):
     path = project / "separated.pdf"
     path.write_bytes(_pdf(_hidden_javascript_stream(b"<< /Filter /FlateDecode >>", separator)))

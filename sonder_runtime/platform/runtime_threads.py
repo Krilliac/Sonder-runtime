@@ -9,7 +9,7 @@ import inspect
 import math
 from threading import Event as _NativeEvent, RLock, Thread as _NativeThread, current_thread
 from time import monotonic
-from typing import Callable
+from typing import Any, Callable
 
 
 class ThreadOwnershipRefused(RuntimeError):
@@ -326,7 +326,7 @@ def install_disposable_owner(owner):
         _PROCESS_OWNER = owner
 
 
-def Thread(*args, **kwargs):
+def Thread(*args: Any, **kwargs: Any) -> Any:
     global _NATIVE_USED
     with _INSTALL_LOCK:
         owner = _PROCESS_OWNER
@@ -335,7 +335,7 @@ def Thread(*args, **kwargs):
     return _NativeThread(*args, **kwargs) if owner is None else owner.thread(*args, **kwargs)
 
 
-def ThreadPoolExecutor(*args, **kwargs):
+def ThreadPoolExecutor(*args: Any, **kwargs: Any) -> Any:
     global _NATIVE_USED
     with _INSTALL_LOCK:
         owner = _PROCESS_OWNER

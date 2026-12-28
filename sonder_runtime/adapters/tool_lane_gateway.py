@@ -36,6 +36,7 @@ from sonder_runtime.application.ports.model_target import target_resolver_withou
 from sonder_runtime.application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
 from sonder_runtime.application.ports.model_gateway import (
     Embedding,
+    ModelGateway,
     ModelRequest,
     ModelResponse,
 )
@@ -52,13 +53,14 @@ class ToolLaneGateway:
 
     def __init__(
         self,
-        gateway: Any,
+        gateway: ModelGateway,
         *,
         resolve_target: Callable[..., Any],
         bindings: Any,
     ) -> None:
         self._gateway = gateway
-        self._resolve_target = target_resolver_without_identity(resolve_target)
+        without_identity: Callable[[Callable[..., Any]], Callable[..., Any]] = target_resolver_without_identity
+        self._resolve_target = without_identity(resolve_target)
         self._bindings = bindings
 
     def _check(self, request: ModelRequest) -> None:
@@ -127,6 +129,10 @@ class ToolLaneGateway:
                 "code infill needs the sonder-inference provider; none is configured "
                 "(set SONDER_MODEL_BACKEND=sonder-inference or SONDER_CODE_PROVIDER=sonder-inference)"
             )
+        # Discovery returns the nested SI transport directly.
+        from .fleet_admission import PressureGateway
+        if isinstance(self._gateway, PressureGateway):
+            self._gateway.admit(context)
         response = gateway.infill(request, context)
         refusal = reply_refusal(
             tier, request.model, self._bindings, getattr(response, "model", None),
@@ -148,7 +154,7 @@ class ServedTierGateway:
     gateway's own.
     """
 
-    def __init__(self, gateway: Any, *, bindings: Any) -> None:
+    def __init__(self, gateway: ModelGateway, *, bindings: Any) -> None:
         self._gateway = gateway
         self._bindings = bindings
 

@@ -42,7 +42,8 @@ class CatalogLimits:
     max_tools: int = 256
     max_events: int = 128
     max_commands: int = 256
-    max_bytes: int = 256_000
+    # Raised from 256_000 once the 96-tool bundle reached 255,022 B (978 B headroom).
+    max_bytes: int = 320_000
 
     def __post_init__(self) -> None:
         if any(isinstance(value, bool) or value <= 0 for value in (

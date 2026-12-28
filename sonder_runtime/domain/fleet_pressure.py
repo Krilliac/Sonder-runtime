@@ -14,8 +14,7 @@ so each fleet owner gets an independent view.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
-
+from dataclasses import dataclass
 
 BAND_LOW = "low"
 BAND_MEDIUM = "medium"
@@ -89,6 +88,33 @@ class PressureTracker:
             utilization=round(raw, 6),
             ts=now,
         )
+
+    def sample_throttled(
+        self,
+        active_calls: object,
+        slots_total: object,
+        *,
+        store_failed: bool = False,
+        min_interval_seconds: float = 1.0,
+        ts: float | None = None,
+    ) -> dict[str, object]:
+        """Update at most once per interval; unknown when store failed or capacity <= 0."""
+        if store_failed:
+            return {"ewma": None, "band": "unknown", "sampled_at": None}
+        cap_int = int(slots_total) if (isinstance(slots_total, int) and not isinstance(slots_total, bool)) else 0
+        if cap_int <= 0:
+            return {"ewma": None, "band": "unknown", "sampled_at": None}
+        active_int = (
+            max(0, int(active_calls))
+            if (isinstance(active_calls, int) and not isinstance(active_calls, bool))
+            else 0
+        )
+        now = float(ts) if ts is not None else time.monotonic()
+        if self._sample_count > 0 and (now - self._last_ts) < min_interval_seconds:
+            cur = self.current()
+            return {"ewma": cur.ewma, "band": cur.band, "sampled_at": cur.ts}
+        sample = self.update(active_int, cap_int, ts=now)
+        return {"ewma": sample.ewma, "band": sample.band, "sampled_at": sample.ts}
 
     def current(self) -> PressureSample:
         return PressureSample(

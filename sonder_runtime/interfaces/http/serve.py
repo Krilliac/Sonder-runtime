@@ -1255,6 +1255,9 @@ def _maybe_live_reload():
         _serve_logger.info(f"Live-reloaded modules: {', '.join(sorted(modules))}")
     if "server" in modules:
         configure_legacy_runtime(modules["server"])
+        from sonder_runtime.adapters import legacy_chat_bridge as _legacy_bridge
+
+        _legacy_bridge.reset_model_advertisement_cache()
     grounding = modules.get("grounding", grounding)
     training_tasks = modules.get("training_tasks", training_tasks)
     intents = modules.get("intents", intents)
@@ -3693,6 +3696,9 @@ def main(
             _serve_logger.critical(f"server cannot bind to {HOST}:{port}, port may already be in use", exc_info=True)
             raise
         # After a drain completes (signal or /v1/admin/drain), stop accepting.
+        lifecycle.coordinator.add_flush_hook(
+            lambda: _CLIENT_PROTOCOL_SLOT.close_current(reason="shutdown")
+        )
         lifecycle.coordinator.add_flush_hook(
             lambda: owned_runtime_thread(
                 target=httpd.shutdown, daemon=True, name="sonder-httpd-shutdown"

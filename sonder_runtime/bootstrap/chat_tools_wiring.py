@@ -20,8 +20,10 @@ from sonder_runtime.bootstrap import generic_agent_dispatch as _generic_agent_di
 from sonder_runtime.domain.agents.delegation import DELEGATION_TOOLS
 from sonder_runtime.domain.chat_tools import (
     CORE_CHAT_TOOL_DEFINITIONS,
+    ORRERY_PURE_DISCOVERY_TOOLS,
     ChatToolRecord,
     chat_tools_payload,
+    parse_tool_arguments,
     preview_tool_arguments,
 )
 from sonder_runtime.domain import public_policy as _public_policy
@@ -389,7 +391,32 @@ def _model_supports_tools(server: Any, model: str) -> bool:
         return False
     try:
         records = records_fn()
-        return any(bool(has_cap_fn(c, "tools", records)) for c in candidates)
+        if any(bool(has_cap_fn(c, "tools", records)) for c in candidates):
+            return True
+        configured_backend = str(os.environ.get("SONDER_MODEL_BACKEND", "") or "").strip().lower()
+        if configured_backend in {"sonder-inference", "sonder_inference"} and isinstance(records, Mapping):
+            for rec_name, rec_val in records.items():
+                if _model_lookup_key(rec_name) not in keys or not isinstance(rec_val, Mapping):
+                    continue
+                sonder_ext = rec_val.get("sonder")
+                if not isinstance(sonder_ext, Mapping):
+                    continue
+                if (
+                    sonder_ext.get("tool_calling") is True
+                    or sonder_ext.get("prompt_injected_tools_ready") is True
+                    or sonder_ext.get("server_prompt_injected_tools") is True
+                ):
+                    return True
+                posture = sonder_ext.get("tool_calling_posture")
+                if isinstance(posture, Mapping) and (
+                    posture.get("native_tools") is True
+                    or posture.get("server_prompt_injected_tools") is True
+                ):
+                    return True
+                features = sonder_ext.get("features")
+                if isinstance(features, Mapping) and features.get("tool_calling") is True:
+                    return True
+        return False
     except Exception:
         return False
 
@@ -492,7 +519,7 @@ def _plan_allows_tool(permission_policy: Any, name: str) -> bool:
     try:
         decision = permission_policy.decide(name, interactive=False, record=False)
         if (
-            name == "tool_search"
+            name in ORRERY_PURE_DISCOVERY_TOOLS
             and getattr(decision, "risk", "") == "unclassified"
             and getattr(decision, "source", "") in {"unclassified", "mode"}
         ):
@@ -537,6 +564,9 @@ def build_http_chat_tool_turn(
         return None
     use_client_exec = bool(client_exec and client_broker is not None)
     if not authorized_tools and not use_client_exec:
+        return None
+    from sonder_runtime.adapters import reference_lookup_lanes as _ref_lookup
+    if _ref_lookup.lookup_turn(model):
         return None
     try:
         mode = str(permission_policy.current_mode() or "")
@@ -797,6 +827,8 @@ def capabilities_payload(
     elif authorized:
         role = "admin" if admin_authorized else "user"
     effective_role = _feature_role(role, account) or ("admin" if auth_mode == "local-open" else "user")
+    from sonder_runtime.adapters.security.permission_policy import permission_policy as _perm_policy
+
     payload: dict[str, Any] = {
         "object": "capabilities",
         "auth_mode": auth_mode,
@@ -809,6 +841,7 @@ def capabilities_payload(
         "client_delegatable_tools": sorted(CLIENT_DELEGATABLE_TOOLS),
         "client_owns_tool_policy": True,
         "host_bypass_allowed": bool(effective_role == "admin"),
+        "unattended_refused_risks": sorted(_perm_policy.unattended_refused_risks()),
         "allowed_features": _public_policy.allowed_features_for_role(
             effective_role,
             public_hosting=bool(public_hosting),
@@ -1082,6 +1115,9 @@ def maybe_open_mcp_chat_tool_turn(
     flag = str(os.environ.get("SONDER_CHAT_TOOLS", "1")).strip().lower()
     if flag in {"0", "false", "no", "off"} or cloud:
         return None
+    from sonder_runtime.adapters import reference_lookup_lanes as _ref_lookup
+    if _ref_lookup.lookup_turn(model):
+        return None
     try:
         mode = str(permission_policy.current_mode() or "")
     except Exception:
@@ -1131,7 +1167,7 @@ def record_work_run_pending_refusal(
     run_id: str,
     decision: Any,
     tool_name: str,
-    arguments: Mapping[str, Any] | None,
+    arguments: Mapping[str, Any] | str | None,
     *,
     refusal_receipt_fn: Callable[..., dict[str, Any] | None],
     mode_label: str = "",
@@ -1143,7 +1179,8 @@ def record_work_run_pending_refusal(
     receipt = refusal_receipt_fn(decision, mode_label=mode_label, modes_allowing=modes_allowing)
     if receipt is None:
         return
-    preview = preview_tool_arguments(tool_name, arguments or {})
+    parsed_args = arguments if isinstance(arguments, Mapping) else parse_tool_arguments(arguments)
+    preview = preview_tool_arguments(tool_name, parsed_args)
     receipt.update({
         "detail": preview["detail"],
         "detail_truncated": preview["detail_truncated"],

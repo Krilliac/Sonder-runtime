@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Iterable, Sequence
 
 from ..ports.repository_intelligence import RepositoryIntelligencePort
-from .index_map import IndexDelta, RankedRepositoryMap, RepositoryIndex
+from .index_map import FileEvidence, IndexDelta, RankedRepositoryMap, RepositoryIndex, SymbolRecord
 from .lsp_multiroot import (
     MultiRepositoryNavigationResult,
     MultiRepositoryNavigator,
@@ -43,6 +43,22 @@ class RepositoryIntelligenceFacade(RepositoryIntelligencePort):
 
     def apply(self, delta: IndexDelta) -> int:
         return self._index.apply(delta)
+
+    def replace_file(
+        self,
+        evidence: FileEvidence,
+        records: Iterable[SymbolRecord],
+        *,
+        expected_generation: int | None = None,
+    ) -> int:
+        """Incrementally replace all symbol records for one exact file version (Rank #3).
+
+        Returns the current generation unchanged without mutating if
+        ``expected_generation`` is stale (older than the current index generation).
+        """
+        if expected_generation is not None and expected_generation < self._index.generation:
+            return self._index.generation
+        return self._index.replace_file(evidence, records)
 
     def ranked_map(self, query: str = "", *, token_budget: int = 2000) -> RankedRepositoryMap:
         return self._index.ranked_map(query, token_budget=token_budget)

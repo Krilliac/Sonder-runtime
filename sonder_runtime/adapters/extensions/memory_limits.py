@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import time
 from typing import Callable, Mapping, Protocol
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 
 
 class ExtensionMemoryLimitError(RuntimeError):
@@ -314,7 +314,9 @@ class _WindowsJobToken:
         with self._lock:
             if self._handle and not self._quiescent_proved:
                 if not self.quiesce(force=True).complete:
-                    raise ExtensionMemoryLimitError("Windows job is not proven quiescent")
+                    obs = self.cleanup_observation
+                    suffix = "" if obs is None else f" (last observation: active={obs[0]})"
+                    raise ExtensionMemoryLimitError("Windows job is not proven quiescent" + suffix)
             self._release_handles()
 
 
@@ -459,6 +461,21 @@ def _proc_uid_threads(status_path: str, uid: int) -> int:
     return threads if real_uid == uid else 0
 
 
+_PROCESS_JOB_SUPPORT_TTL_SECONDS = 30.0
+_PROCESS_JOB_SUPPORT_CACHE_MAX_ENTRIES = 8
+_PROCESS_JOB_SUPPORT_CACHE_LOCK = Lock()
+_PROCESS_JOB_SUPPORT_CACHE: dict[tuple[str, str, bool], tuple[float, tuple[bool, str]]] = {}
+_DEFAULT_WHICH = shutil.which
+_DEFAULT_COMMAND_RUNNER = subprocess.run
+_DEFAULT_MONOTONIC = time.monotonic
+
+
+def clear_process_job_support_cache() -> None:
+    """Clear the bounded shared POSIX ``process_job_support`` TTL cache."""
+    with _PROCESS_JOB_SUPPORT_CACHE_LOCK:
+        _PROCESS_JOB_SUPPORT_CACHE.clear()
+
+
 class NativeExtensionMemoryLimiter:
     """Apply an OS-owned hard limit to one extension process."""
 
@@ -468,9 +485,9 @@ class NativeExtensionMemoryLimiter:
         os_module=os,
         resource_module=None,
         platform_name=None,
-        which: Callable[[str], str | None] = shutil.which,
-        command_runner: Callable[..., object] = subprocess.run,
-        monotonic: Callable[[], float] = time.monotonic,
+        which: Callable[[str], str | None] = _DEFAULT_WHICH,
+        command_runner: Callable[..., object] = _DEFAULT_COMMAND_RUNNER,
+        monotonic: Callable[[], float] = _DEFAULT_MONOTONIC,
         sleeper: Callable[[float], None] = time.sleep,
         systemd_user: bool | None = None,
     ) -> None:
@@ -482,6 +499,16 @@ class NativeExtensionMemoryLimiter:
         self._monotonic = monotonic
         self._sleeper = sleeper
         self._systemd_user = systemd_user
+        self._process_job_support_lock = Lock()
+        self._process_job_support_cache: dict[tuple[str, str, bool], tuple[float, tuple[bool, str]]] = {}
+
+    def _uses_default_probes(self) -> bool:
+        return (
+            self._os is os
+            and self._which is _DEFAULT_WHICH
+            and self._command_runner is _DEFAULT_COMMAND_RUNNER
+            and self._monotonic is _DEFAULT_MONOTONIC
+        )
 
     def _systemd_user_scope(self) -> bool:
         user_scope = self._systemd_user
@@ -536,7 +563,47 @@ class NativeExtensionMemoryLimiter:
         detail = " ".join(detail.split())[:240]
         return False, f"systemd manager is unavailable: {detail}"
 
-    def process_job_support(self) -> tuple[bool, str]:
+    def _cached_process_job_support(
+        self,
+        systemctl: str,
+        *,
+        user_scope: bool,
+        refresh: bool,
+    ) -> tuple[bool, str]:
+        use_shared = self._uses_default_probes()
+        lock = _PROCESS_JOB_SUPPORT_CACHE_LOCK if use_shared else self._process_job_support_lock
+        cache = _PROCESS_JOB_SUPPORT_CACHE if use_shared else self._process_job_support_cache
+        clock = time.monotonic if use_shared else self._monotonic
+        cache_key = (str(self._platform_name), str(systemctl), bool(user_scope))
+        now = float(clock())
+        with lock:
+            if not refresh:
+                entry = cache.get(cache_key)
+                if entry is not None:
+                    cached_at, cached_result = entry
+                    age = now - cached_at
+                    if 0.0 <= age < _PROCESS_JOB_SUPPORT_TTL_SECONDS:
+                        return cached_result
+                    cache.pop(cache_key, None)
+        result = self._probe_systemd_manager(systemctl, user_scope=user_scope)
+        store_time = float(clock())
+        with lock:
+            expired = [
+                key
+                for key, (cached_at, _value) in cache.items()
+                if (store_time - cached_at) >= _PROCESS_JOB_SUPPORT_TTL_SECONDS
+                or store_time < cached_at
+            ]
+            for key in expired:
+                cache.pop(key, None)
+            cache.pop(cache_key, None)
+            while len(cache) >= _PROCESS_JOB_SUPPORT_CACHE_MAX_ENTRIES:
+                oldest_key = next(iter(cache))
+                cache.pop(oldest_key, None)
+            cache[cache_key] = (store_time, result)
+        return result
+
+    def process_job_support(self, *, refresh: bool = False) -> tuple[bool, str]:
         """Report whether strong descendant-owning jobs can start now."""
         if self._platform_name == "nt":
             return True, "Windows Job Objects are available"
@@ -546,7 +613,20 @@ class NativeExtensionMemoryLimiter:
             _, systemctl, user_scope = self._systemd_tools()
         except ExtensionMemoryLimitError as exc:
             return False, str(exc)
-        return self._probe_systemd_manager(systemctl, user_scope=user_scope)
+        return self._cached_process_job_support(
+            systemctl,
+            user_scope=user_scope,
+            refresh=refresh,
+        )
+
+    def containment_capabilities(self, *, refresh: bool = False) -> dict[str, object]:
+        """Return a read-only readiness snapshot for native process containment."""
+        supported, detail = self.process_job_support(refresh=refresh)
+        return {
+            "platform": self._platform_name,
+            "job_scope_supported": bool(supported),
+            "detail": detail,
+        }
 
     def prepare_process_job(
         self,
@@ -1005,4 +1085,5 @@ __all__ = [
     "NativeExtensionMemoryLimiter",
     "PreparedProcessContainment",
     "ProcessContainmentResult",
+    "clear_process_job_support_cache",
 ]

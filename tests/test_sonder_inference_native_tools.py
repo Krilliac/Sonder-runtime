@@ -948,13 +948,18 @@ def test_provider_bridge_refuses_and_reroutes_tool_role_messages_without_native_
     legacy_gw = _gateway(FakeInference(health=_health(capabilities=["streaming"])))
     graph = SimpleNamespace(provider_bindings=bindings, model_gateway=legacy_gw)
     rung = bridge.RungBinding(provider="sonder_inference", tier="code")
-    bridge.set_native_tools_probe(lambda p: p == "sonder_inference" and legacy_gw.supports_native_tools())
-    with pytest.raises(ModelCallError) as exc_info:
-        legacy_chat_bridge.ollama_only_reroute(
-            legacy_gw, trailing_tool_payload, rung, model="qwen2.5-coder:7b", graph=graph,
-            loopback_endpoint=True, context_probe=lambda: 8192,
-        )
-    assert exc_info.value.kind == bridge.UNSUPPORTED_FEATURE_KIND
+    prev_probe = bridge.set_native_tools_probe(
+        lambda p: p == "sonder_inference" and legacy_gw.supports_native_tools()
+    )
+    try:
+        with pytest.raises(ModelCallError) as exc_info:
+            legacy_chat_bridge.ollama_only_reroute(
+                legacy_gw, trailing_tool_payload, rung, model="qwen2.5-coder:7b", graph=graph,
+                loopback_endpoint=True, context_probe=lambda: 8192,
+            )
+        assert exc_info.value.kind == bridge.UNSUPPORTED_FEATURE_KIND
+    finally:
+        bridge.set_native_tools_probe(prev_probe)
 
 
 def test_ollama_only_reroute_respects_native_tools_probe_and_preserves_fallback():
@@ -973,21 +978,26 @@ def test_ollama_only_reroute_respects_native_tools_probe_and_preserves_fallback(
         "options": {"num_predict": 64},
     }
 
-    # Capable worker: probe reports True -> stays on sonder_inference (no reroute).
-    bridge.set_native_tools_probe(lambda p: p == "sonder_inference" and capable_gw.supports_native_tools())
-    assert legacy_chat_bridge.ollama_only_reroute(
-        capable_gw, payload, rung, model="qwen2.5-coder:7b", graph=graph_capable,
-        loopback_endpoint=True, context_probe=lambda: 16384,
-    ) is None
-
-    # Non-capable worker: local Ollama fallback is retired, so ollama_only_reroute fails closed with ModelCallError.
-    bridge.set_native_tools_probe(lambda p: p == "sonder_inference" and legacy_gw.supports_native_tools())
-    with pytest.raises(ModelCallError) as exc_info:
-        legacy_chat_bridge.ollama_only_reroute(
-            legacy_gw, payload, rung, model="qwen2.5-coder:7b", graph=graph_legacy,
+    prev_probe = bridge.set_native_tools_probe(
+        lambda p: p == "sonder_inference" and capable_gw.supports_native_tools()
+    )
+    try:
+        # Capable worker: probe reports True -> stays on sonder_inference (no reroute).
+        assert legacy_chat_bridge.ollama_only_reroute(
+            capable_gw, payload, rung, model="qwen2.5-coder:7b", graph=graph_capable,
             loopback_endpoint=True, context_probe=lambda: 16384,
-        )
-    assert exc_info.value.kind == bridge.UNSUPPORTED_FEATURE_KIND
+        ) is None
+
+        # Non-capable worker: local Ollama fallback is retired, so ollama_only_reroute fails closed with ModelCallError.
+        bridge.set_native_tools_probe(lambda p: p == "sonder_inference" and legacy_gw.supports_native_tools())
+        with pytest.raises(ModelCallError) as exc_info:
+            legacy_chat_bridge.ollama_only_reroute(
+                legacy_gw, payload, rung, model="qwen2.5-coder:7b", graph=graph_legacy,
+                loopback_endpoint=True, context_probe=lambda: 16384,
+            )
+        assert exc_info.value.kind == bridge.UNSUPPORTED_FEATURE_KIND
+    finally:
+        bridge.set_native_tools_probe(prev_probe)
 
 
 def test_presend_fallback_triggers_on_unreachable_and_does_not_mask_capability_refusal():

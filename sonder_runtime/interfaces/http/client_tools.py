@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
+from sonder_runtime.application.chat.tool_loop import ChatToolOutcome
+
 TOOL_BACKEND_CLIENT = "client"
 _CREDENTIAL_ARG_KEYS: frozenset[str] = frozenset({
     "token",
@@ -673,7 +675,13 @@ def merge_client_tool_receipt(
 ) -> None:
     """Attach client tool records and non-stream handoff metadata to ``sonder_receipt``."""
     if tool_turn is not None and getattr(tool_turn, "records", None):
-        receipt["tools"] = [record.to_receipt() for record in tool_turn.records]
+        if isinstance(tool_turn, ChatToolOutcome):
+            receipt["tools"] = tool_turn.receipt_entries()
+        else:
+            receipt["tools"] = ChatToolOutcome(
+                content="",
+                records=tuple(tool_turn.records),
+            ).receipt_entries()
     if slash_records:
         existing = receipt.setdefault("tools", [])
         if isinstance(existing, list):
