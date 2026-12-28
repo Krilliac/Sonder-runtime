@@ -303,8 +303,13 @@ def evaluate_retrieval(
     )
     if not freshness_valid:
         reasons.append("freshness is invalid")
-    if temporal is not None and not temporal.is_valid_at(now):
-        reasons.append("outside temporal validity interval")
+    if temporal is not None:
+        try:
+            temporal.validate_relationships(memory_id)
+        except ValueError:
+            reasons.append("invalid temporal relationships")
+        if not temporal.is_valid_at(now):
+            reasons.append("outside temporal validity interval")
     if not include_stale and policy.default_max_age is not None and freshness_valid and freshness <= 0.0:
         reasons.append("stale memory excluded")
     return RetrievalDecision(

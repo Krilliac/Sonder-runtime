@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 572,
+      "file_count": 573,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -269,6 +269,7 @@
         "sonder_runtime/adapters/inference/openai_compat_gateway.py",
         "sonder_runtime/adapters/inference/openai_protocol_probe.py",
         "sonder_runtime/adapters/inference/openrouter_gateway.py",
+        "sonder_runtime/adapters/inference/orrery_8x1_launch.py",
         "sonder_runtime/adapters/inference/overflow_availability.py",
         "sonder_runtime/adapters/inference/overflow_route.py",
         "sonder_runtime/adapters/inference/pool_model_catalog.py",

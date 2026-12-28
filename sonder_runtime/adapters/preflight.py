@@ -105,6 +105,14 @@ def _check_runtime_policy() -> CheckResult:
         return CheckResult("runtime_policy", False, True, str(exc))
 
 
+@dataclass(frozen=True)
+class _InferenceCheck(CheckResult):
+    """Carry provider readiness without changing the serialized CheckResult."""
+
+    kind: str
+    synthetic: bool = False
+
+
 def _check_inference_origin(
     origin: str,
     *,
@@ -115,9 +123,13 @@ def _check_inference_origin(
     configured_origin: str | None = None,
 ) -> CheckResult:
     url = origin.rstrip("/") + "/v1/sonder/health"
-    host = urlsplit(origin).hostname or ""
+    host = "inference"
     try:
+        host = urlsplit(origin).hostname or ""
         from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+            API_VERSION,
+            _error_document_fields,
+            _reported_api_version,
             si_auth_headers,
         )
         request = urllib.request.Request(
@@ -135,31 +147,56 @@ def _check_inference_origin(
             if not isinstance(payload, dict):
                 raise ValueError("health response must be an object")
             state = str(payload.get("status") or payload.get("state") or "").strip().lower()
-            models = len(payload.get("models") or [])
+            models = payload.get("models")
+            model_count = len(models) if isinstance(models, list) else 0
+            api = _reported_api_version(payload)
+            code, _ = _error_document_fields(payload)
+            # Reuse the trusted request. A provider can be incompatible even
+            # when the required transport check reports a ready endpoint.
+            if response.status in (401, 403) or (api is not None and api != API_VERSION):
+                kind = "misconfigured"
+            elif code == "overloaded" or response.status == 429:
+                kind = "overloaded"
+            elif api is None:
+                kind = "misconfigured"
+            elif code or response.status != 200 or state != "ready":
+                kind = "unreachable"
+            else:
+                kind = "ready"
             if response.status != 200 or state != "ready":
                 hint = (
                     "; check inference auth token/headers"
                     if response.status in (401, 403)
                     else "; inspect sonder-infer health and auth configuration"
                 )
-                return CheckResult(
-                    name, False, required,
-                    f"{host}: HTTP {response.status} state={state or 'unknown'}{hint}",
+                status = state if state in ("starting", "draining", "degraded", "unavailable") else "unknown"
+                return _InferenceCheck(
+                    name, False, required, f"{host}: HTTP {response.status} state={status}{hint}", kind,
                 )
-            return CheckResult(name, True, required, f"{host}: ready ({models} models)")
+            return _InferenceCheck(
+                name, True, required, f"{host}: ready ({model_count} models)",
+                kind, payload.get("synthetic") is True,
+            )
     except urllib.error.HTTPError as exc:
         hint = (
             "; check inference auth token/headers"
             if exc.code in (401, 403)
             else "; inspect sonder-infer health and auth configuration"
         )
-        return CheckResult(name, False, required, f"{host}: {exc}{hint}")
+        if exc.code in (401, 403):
+            kind = "misconfigured"
+        elif exc.code in (429, 503):
+            # Without a decoded error envelope do not promise a fallback
+            # for a server that may be at its connection limit.
+            kind = "overloaded"
+        else:
+            kind = "unreachable"
+        return _InferenceCheck(name, False, required, f"{host}: HTTP {exc.code}{hint}", kind)
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return CheckResult(
-            name,
-            False,
-            required,
-            f"{host}: {exc}; start `sonder-infer serve` or pass --skip-ollama for offline checks",
+        return _InferenceCheck(
+            name, False, required,
+            f"{host}: {type(exc).__name__}; start `sonder-infer serve` or pass --skip-ollama for offline checks",
+            "misconfigured" if isinstance(exc, ValueError) else "unreachable",
         )
 
 
@@ -205,30 +242,38 @@ def _check_ollama_workers(
     return []
 
 
-def _sonder_inference_result() -> CheckResult | None:
+def _sonder_inference_result(*, observation: CheckResult | None = None) -> CheckResult | None:
     from sonder_runtime.adapters.provider_bindings import provider_bindings_from_env
+    from sonder_runtime.application.observability.prediction_reprompt_status import scrub_doctor_text
 
     try:
         bindings = provider_bindings_from_env()
     except ValueError as exc:
-        return CheckResult("sonder_inference", False, False, f"invalid provider bindings: {exc}")
+        detail = scrub_doctor_text(f"invalid provider bindings: {exc}")[:240]
+        return CheckResult("sonder_inference", False, False, detail)
     if "sonder_inference" not in bindings.bound_providers:
         return None
-    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
-        SonderInferenceGateway,
-    )
 
-    readiness = SonderInferenceGateway().readiness()
-    ready = readiness.kind == "ready"
-    detail = readiness.detail
-    if ready and readiness.synthetic:
+    if observation is None:
+        from sonder_runtime.adapters.inference.sonder_inference_gateway import SonderInferenceGateway
+
+        readiness = SonderInferenceGateway().readiness()
+        kind, detail, synthetic = readiness.kind, readiness.detail, readiness.synthetic
+    else:
+        kind = getattr(observation, "kind", "ready" if observation.ok else "misconfigured")
+        synthetic = getattr(observation, "synthetic", False)
+        detail = observation.detail
+        if observation.ok and kind != "ready":
+            detail = "provider readiness: " + kind
+    ready = kind == "ready"
+    if ready and synthetic:
         detail += " (MOCK backend: synthetic output)"
     fallback = bindings.fallbacks.get("sonder_inference")
-    if readiness.kind == "unreachable" and fallback:
+    if kind == "unreachable" and fallback:
         detail += f"; requests it never receives fall back to {fallback}"
-    elif readiness.kind == "misconfigured":
+    elif kind == "misconfigured":
         detail += "; every request fails until this is fixed"
-    return CheckResult("sonder_inference", ready, False, detail)
+    return CheckResult("sonder_inference", ready, False, scrub_doctor_text(detail)[:240])
 
 
 def _check_openrouter() -> CheckResult | None:
@@ -319,8 +364,13 @@ def run_preflight(
             ollama_endpoint.configure_typed_ca_bundle(ca_bundle)
         except ValueError as exc:
             checks.append(CheckResult("inference_ca_bundle", False, False, str(exc)))
-        checks.append(_check_inference(config, timeout=ollama_timeout))
+        primary = _check_inference(config, timeout=ollama_timeout)
+        checks.append(primary)
         checks.extend(_check_ollama_workers(config, timeout=ollama_timeout))
+        if getattr(getattr(config, "membership", None), "mode", None) != "external":
+            inference = _sonder_inference_result(observation=primary)
+            if inference is not None:
+                checks.append(inference)
     router = _check_openrouter()
     if router is not None:
         checks.append(router)

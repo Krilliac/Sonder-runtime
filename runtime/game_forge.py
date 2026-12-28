@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import assetgen
 import import_autofix
 from sonder_runtime.adapters.execution_tools import code_runner
+from sonder_runtime.domain.projects.paths import find_collisions, normalize_path
 
 
 LANGUAGES = {"python", "javascript", "cpp", "csharp"}
@@ -230,12 +231,30 @@ def _copy_one(source: str, target: str) -> None:
 
 
 def _copy_assets(pack: dict, destination: str) -> None:
+    filenames = [row["path"] for row in pack.get("files", [])]
+    if any(not isinstance(name, str) for name in filenames):
+        raise ValueError("unsafe asset name in pack")
+    # Include the final manifest in the same namespace. Report positions only:
+    # these names have not yet passed the single-segment asset policy.
+    paths = [normalize_path(name.replace("\\", "/")) for name in filenames]
+    paths.append("manifest.json")
+    collisions = find_collisions(paths)
+    if collisions:
+        left, right = collisions[0]
+        first = paths.index(left)
+        second = paths.index(right, first + 1 if left == right else 0)
+
+        def member(index: int) -> str:
+            return "manifest.json" if index == len(filenames) else f"row {index + 1}"
+
+        raise ValueError(f"asset path collision between {member(first)} and {member(second)}")
+    for index, filename in enumerate(filenames, 1):
+        if not assetgen._manifest_row_name_is_safe(filename):
+            raise ValueError(f"unsafe asset name in pack row {index}")
+
     os.mkdir(destination)
     _require_real_dir(destination, os.path.dirname(destination))
-    for row in pack.get("files", []):
-        filename = row["path"]
-        if not assetgen._manifest_row_name_is_safe(filename):
-            raise ValueError("unsafe asset name in pack: %r" % (filename,))
+    for filename in filenames:
         _copy_one(os.path.join(pack["root"], filename), os.path.join(destination, filename))
     _copy_one(pack["manifest"], os.path.join(destination, "manifest.json"))
     _require_real_dir(destination, os.path.dirname(destination))

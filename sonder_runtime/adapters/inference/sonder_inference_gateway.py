@@ -1421,8 +1421,11 @@ class SonderInferenceConfig:
 
 def normalize_base_url(value: str) -> str:
     """Validate an Inference base URL; map bind-all addresses to loopback."""
-    raw = str(value or "").strip()
-    parts = urlsplit_or_none(raw)
+    raw = str(value or "")
+    # Both strip() and urlsplit() can silently discard raw controls.
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+        raise InvalidInput("sonder-inference base URL contains a control character")
+    parts = urlsplit_or_none(raw.strip())
     if parts is None:
         raise InvalidInput(
             "sonder-inference base URL %r is not a valid URL" % redact_url(raw)
@@ -2497,6 +2500,12 @@ def parse_batch_planner_preemption(
     raw = diag.get("batch_planner")
     if not isinstance(raw, Mapping):
         return None
+    recompute_keys = (
+        "last_preemption_recompute_cost_us", "last_preemption_recompute_us", "last_recompute_us",
+    )
+    spill_keys = (
+        "last_preemption_spill_cost_us", "last_preemption_spill_us", "last_spill_us",
+    )
     known_keys = (
         "active_preemptions",
         "active",
@@ -2506,10 +2515,8 @@ def parse_batch_planner_preemption(
         "preemption_recomputes",
         "recompute_count",
         "recomputes",
-        "last_preemption_recompute_us",
-        "last_recompute_us",
-        "last_preemption_spill_us",
-        "last_spill_us",
+        *recompute_keys,
+        *spill_keys,
         "last_preemption_used_spill",
         "last_used_spill",
         "last_preemption_victim_action",
@@ -2526,10 +2533,17 @@ def parse_batch_planner_preemption(
     )
     if active is None or spills is None or recomputes is None:
         return None
-    last_recompute_raw = raw.get("last_preemption_recompute_us", raw.get("last_recompute_us"))
-    last_recompute_us = None if last_recompute_raw is None else _as_nonneg_float(last_recompute_raw)
-    last_spill_raw = raw.get("last_preemption_spill_us", raw.get("last_spill_us"))
-    last_spill_us = None if last_spill_raw is None else _as_nonneg_float(last_spill_raw)
+
+    def cost_us(keys: tuple[str, ...]) -> float | None:
+        # An explicit null is not permission to use a stale alias. Compare
+        # before rounding to float so distinct large integer costs disagree.
+        values = [raw[k] for k in keys if k in raw]
+        if not values or any(_as_nonneg_float(v) is None or v != values[0] for v in values):
+            return None
+        return float(values[0])
+
+    last_recompute_us = cost_us(recompute_keys)
+    last_spill_us = cost_us(spill_keys)
     last_used_spill_raw = raw.get("last_preemption_used_spill", raw.get("last_used_spill"))
     last_used_spill = last_used_spill_raw if type(last_used_spill_raw) is bool else None
     last_action_raw = raw.get("last_preemption_victim_action", raw.get("last_victim_action"))
@@ -8761,6 +8775,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
 __all__ = [
     "API_VERSION",
+    "_error_document_fields",
     "CORRELATION_VALUE",
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",

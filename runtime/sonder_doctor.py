@@ -899,7 +899,47 @@ def _summarize_placement_plan(plan: dict) -> dict:
         "warnings": [_plan_text(w) for w in list(plan.get("warnings") or ())[:8]],
         "reasons": [_plan_text(r) for r in list(plan.get("reasons") or ())[:8]],
     }
+    routed = plan.get("routed_experts")
+    if isinstance(routed, dict):
+        total, active = routed.get("total"), routed.get("active")
+        if type(total) is int and type(active) is int and 1 <= active <= total <= 0xFFFFFFFF:
+            summary["routed_experts"] = {"total": total, "active": active}
     return summary
+
+
+def summarize_orrery_8x1_offline_launch(
+    *,
+    num_ctx: int,
+    gpu_free_bytes: int,
+    host,
+    backbones,
+    gpu_index: int = 0,
+    tensor_device: str = "CUDA0",
+) -> dict[str, object] | None:
+    """Return a bounded offline doctor summary for provisioned Orrery-MoE-8x1 backbones."""
+    from sonder_runtime.adapters.inference.orrery_8x1_launch import plan_orrery_8x1_launch
+
+    planned = plan_orrery_8x1_launch(
+        num_ctx=num_ctx,
+        gpu_free_bytes=gpu_free_bytes,
+        host=host,
+        backbones=backbones,
+        gpu_index=gpu_index,
+        tensor_device=tensor_device,
+    )
+    if planned is None:
+        return None
+    p = planned.placement
+    return {
+        "tier": p.tier.value,
+        "num_ctx": p.num_ctx,
+        "vram_bytes": p.vram_bytes,
+        "cold_host_bytes": p.cold_host_bytes,
+        "offload_experts": p.offload_experts,
+        "expert_cache_mib": p.expert_cache_mib,
+        "no_mmap": "--no-mmap" in planned.argv,
+        "argv": list(planned.argv),
+    }
 
 
 def _resolve_doctor_plan_target(gw, *, refresh: bool = False) -> tuple[str | None, str | None]:
