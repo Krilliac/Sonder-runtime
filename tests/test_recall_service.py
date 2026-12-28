@@ -173,6 +173,11 @@ def test_server_live_reload_updates_adapter(monkeypatch):
 
 
 def test_server_uses_application_recall_without_root_import():
+    from sonder_runtime.adapters import chat_run_backend
+
     source = inspect.getsource(server._answer)
-    assert "_application().recall.retrieve_page(" in source
+    compat_source = inspect.getsource(chat_run_backend.retrieve_recalls_compat)
+    assert "_chat_run_backend.retrieve_recalls_compat(" in source
+    assert "_application().recall" in source
+    assert "retrieve_page" in compat_source
     assert "recall.recall(" not in source

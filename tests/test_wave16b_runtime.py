@@ -444,6 +444,7 @@ def test_serve_live_reload_resets_model_advertisement_cache(
         lambda: resets.append(1),
     )
     monkeypatch.setattr(http_serve, "configure_legacy_runtime", lambda _srv: None)
+    monkeypatch.setattr(http_serve, "grounding", http_serve.grounding)
 
     # Non-server reload does not flush model advertisement cache.
     monkeypatch.setattr(

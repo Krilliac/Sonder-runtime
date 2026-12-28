@@ -33,7 +33,7 @@ USAGE_LINES = [
     ("/todo delete", "usage: /todo delete <task-id>"),
     ("/todo plan only-a-title", "usage: /todo plan <title> | <step>"),
     ("/todo depend a", "usage: /todo depend <task-id> <depends-on-id>"),
-    ("/mcp bogus", "usage: /mcp [status|refresh|help]  (unknown MCP action 'bogus')"),
+    ("/mcp bogus", "usage: /mcp [status|refresh|external|help]  (unknown MCP action 'bogus')"),
     ("/write only-a-path", "usage: /write <path> <text>"),
     ("/edit a.txt|old", "usage: /edit <path>|<old>|<new>"),
     ("/read", "usage: /read <path>"),
