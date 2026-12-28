@@ -12,7 +12,7 @@ import re
 from collections.abc import Mapping
 
 from ...domain.security.delete_calls import HOST_PROGRAM_TOOLS
-from .powershell_ast import PowerShellInspection, inspect_powershell
+from .powershell_ast import PowerShellInspection, inspect_powershell, inspect_powershell_argv
 
 _LANGUAGES = frozenset({"powershell", "pwsh", "ps1"})
 _CODE_TOOLS = frozenset({"run_code", "runwindow"})
@@ -192,7 +192,8 @@ def _argv(argv, stdin="", *, local=True, script_reader=None):
     if not all(isinstance(item, str) for item in argv):
         return _opaque("invalid PowerShell argv")
     # Each native argv element is data, not a fragment to interpolate as code.
-    result = inspect_powershell("& " + " ".join(_quote(item) for item in argv))
+    seq = argv if isinstance(argv, (list, tuple)) else list(argv)
+    result = inspect_powershell_argv(seq, inspector=inspect_powershell)
     if not result.inspectable and result.reason not in {
         "external PowerShell script needs inspection", "PowerShell command reads unseen stdin",
     }:

@@ -81,6 +81,25 @@ _ALLOWED_W2_STATUS = frozenset({"verified", "unlinked", "invalid", "unconfigured
 _ALLOWED_W2_FORMATS = frozenset({"pq2_0", "q4_0"})
 _ALLOWED_W2_TIERS = frozenset({"CPU_CCD1_AVX2", "IGPU_RDNA2_AUX"})
 
+SPEC_SUSPEND_REASONS: frozenset[str] = frozenset({
+    "none",
+    "multi_request_batch",
+    "pending_request",
+    "exclusive_pending",
+    "cancelled",
+    "architecture_unsupported",
+    "mtp_state_drifted",
+    "budget_too_small",
+    "cooldown_active",
+    "verify_cost_regression",
+    "slot_invalidated",
+    "history_out_of_sync",
+    "unknown",
+})
+_NON_SECRET_NUMERIC_METRIC_KEYS: frozenset[str] = frozenset({
+    "estimator_ms_per_decode_token",
+})
+
 _URL_RE = re.compile(r"(?i)\b(?:https?|ftp|file|ssh|ws|wss)://[^\s\"'<>]*")
 _WIN_PATH_RE = re.compile(r"(?i)[A-Za-z]:[\\/][^\s\"'<>]*")
 _POSIX_PATH_RE = re.compile(r"(?:^|(?<=[^A-Za-z0-9_]))/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]+")
@@ -294,8 +313,19 @@ def _scrub_doctor_payload_inner(
                 return "[redacted-secret]"
             raw_key = str(k)
             safe_key = scrub_doctor_text(raw_key)
-            child_redact = redact_strings or _is_sensitive_secret_key(raw_key)
-            if child_redact and not isinstance(v, (Mapping, list, tuple)):
+            is_non_secret_metric = (
+                not redact_strings
+                and raw_key.strip().lower() in _NON_SECRET_NUMERIC_METRIC_KEYS
+                and not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(v)
+            )
+            child_redact = redact_strings or (
+                not is_non_secret_metric and _is_sensitive_secret_key(raw_key)
+            )
+            if is_non_secret_metric:
+                out[safe_key] = int(v) if type(v) is int else float(v)
+            elif child_redact and not isinstance(v, (Mapping, list, tuple)):
                 budget[0] -= 1
                 if budget[0] < 0:
                     return "[redacted-secret]"

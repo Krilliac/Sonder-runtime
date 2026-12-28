@@ -33,6 +33,7 @@ import os
 import shutil
 import subprocess
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -151,16 +152,19 @@ def inspect_powershell(source: str) -> PowerShellInspection:
     return verdict
 
 
-def inspect_powershell_argv(argv: list[str] | tuple[str, ...]) -> PowerShellInspection:
+def inspect_powershell_argv(
+    argv: Sequence[str],
+    *,
+    inspector: Callable[[str], PowerShellInspection] | None = None,
+) -> PowerShellInspection:
     """Inspect a structured PowerShell argv without allowing shell expansion."""
-    if not argv or not all(isinstance(item, str) for item in argv):
+    if (
+        not isinstance(argv, Sequence)
+        or isinstance(argv, (str, bytes, bytearray))
+        or not argv
+        or not all(isinstance(item, str) for item in argv)
+    ):
         return PowerShellInspection(False, "invalid PowerShell argv")
-
-    def quote(item: str) -> str:
-        # Preserve parameter tokens so CommandParameterAst remains visible;
-        # quote every other argument as a literal PowerShell string.
-        if item.startswith("-") and item.replace("-", "").replace("_", "").isalnum():
-            return item
-        return "'" + item.replace("'", "''") + "'"
-
-    return inspect_powershell("& " + " ".join(quote(item) for item in argv))
+    check = inspect_powershell if inspector is None else inspector
+    quoted = " ".join("'" + item.replace("'", "''") + "'" for item in argv)
+    return check("& " + quoted)
