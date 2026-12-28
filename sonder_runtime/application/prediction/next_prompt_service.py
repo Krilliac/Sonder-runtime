@@ -554,19 +554,32 @@ class NextPromptService:
         workspace: WorkspaceSignal,
         action: str | None,
         limit: int,
+        *,
+        passive: bool = False,
     ) -> tuple[tuple[dict[str, object], ...], tuple[str, str] | None]:
-        self._ensure_p5_restored_locked(scope_id)
+        if not passive:
+            self._ensure_p5_restored_locked(scope_id)
         inputs = (*workspace.dirty, workspace.failure, workspace.branch)
         if not scope_id or any(x and not self._validate_target_slot(x) for x in inputs):
             workspace = EMPTY
         state = self._p5_states.get(scope_id)
+        if passive and scope_id and state is None:
+            # Installing a saved scope can evict another scope and revoke
+            # its pending top-1. Rank this snapshot without admitting it.
+            status, raw, _ = self._load_p5_snapshot_checked(scope_id)
+            if status == "valid" and raw is not None:
+                try:
+                    state = _ScopeState(predictor=P5TargetPredictor.loads(raw))
+                except ValueError:
+                    state = None
         if state is None:
             if not (workspace.dirty or workspace.failure):
                 return (), None
             predictor = P5TargetPredictor(self._p5_frozen, self._p5_cutoffs)
             stored_ctx: tuple[Signal, ...] = ()
         else:
-            self._p5_states.move_to_end(scope_id)
+            if not passive:
+                self._p5_states.move_to_end(scope_id)
             predictor = state.predictor
             stored_ctx = state.context
         ctx = self._compose_context(sig, history, stored_ctx)
@@ -800,31 +813,17 @@ class NextPromptService:
         workspace: WorkspaceSignal = EMPTY,
     ) -> dict[str, object]:
         """Return read-only P4 Conformal CTW forecast plus passive P5 target-slot candidates."""
-        scope_id = ctx.resolved_scope_id()
-        safe_ctx = TurnContext(
-            last_prompt=ctx.last_prompt if self._passes_redactor(ctx.last_prompt) else "",
-            last_tool=ctx.last_tool,
-            outcome=ctx.normalized_outcome(),
-            workspace_hint="",
-            scope_id=scope_id,
-        )
-        sig = self._build_signal(
-            safe_ctx,
-            frontier_kind=frontier_kind,
-            ready_nodes=ready_nodes,
-            ci_action=ci_action,
-            retry_used=retry_used,
-        )
         with self._planner_lock:
-            context = self._compose_context(sig, history, self._planner_context)
-            plan = self._factored_planner.predict(context)
-            cold = self._factored_planner.is_cold
-            p5_candidates, notice = self._rank_scoped_locked(scope_id, sig, history, workspace, None, 5)
-        summary = forecast_summary(plan, signal=sig, cold=cold)
-        # POLICY BOUNDARY: prefetch_hint stays strictly from P4ConformalCtwPlanner.
-        summary["target_ranker_backend"] = TARGET_RANKER_BACKEND
-        summary["target_slot_candidates"] = list(p5_candidates)
-        summary["display_notice"] = notice
+            _, summary = self.capture_p4_signal(
+                ctx,
+                frontier_kind=frontier_kind,
+                ready_nodes=ready_nodes,
+                ci_action=ci_action,
+                retry_used=retry_used,
+                history=history,
+                passive=True,
+                workspace=workspace,
+            )
         return summary
 
     def capture_p4_signal(
@@ -836,11 +835,14 @@ class NextPromptService:
         ci_action: str | None = None,
         retry_used: bool = False,
         history: Sequence[Signal] = (),
+        passive: bool = False,
+        workspace: WorkspaceSignal = EMPTY,
     ) -> tuple[P4Signal, dict[str, object]]:
         """Capture unrounded native P4 signal under ``_planner_lock`` without copying summary confidence.
 
         Requires top-ranked and selected action agreement for ``proactive_allowed``;
         leaves empirical precision strictly in the owner's ``P4ConformalCalibrationGate``.
+        Passive capture preserves pending predictions and adds workspace-aware P5 rows.
         """
         scope_id = ctx.resolved_scope_id()
         safe_ctx = TurnContext(
@@ -861,6 +863,10 @@ class NextPromptService:
             context = self._compose_context(sig, history, self._planner_context)
             plan = self._factored_planner.predict(context)
             cold = self._factored_planner.is_cold
+            if passive:
+                p5_candidates, notice = self._rank_scoped_locked(
+                    scope_id, sig, history, workspace, None, 5, passive=True
+                )
         catalogue = EXTENDED_ACTIONS if len(plan.probabilities) == len(EXTENDED_ACTIONS) else P4_ACTIONS
         top_idx = plan.top[0] if plan.top else 0
         raw_prob = float(plan.probabilities[top_idx]) if 0 <= top_idx < len(plan.probabilities) else 0.0
@@ -874,8 +880,14 @@ class NextPromptService:
             proactive_allowed=bool(agrees and not cold and plan.prefetch is not None),
             source="P4",
         )
-        self._record_pending_top1(scope_id, "action", str(plan.action or ""))
+        if not passive:
+            self._record_pending_top1(scope_id, "action", str(plan.action or ""))
         summary = forecast_summary(plan, signal=sig, cold=cold)
+        if passive:
+            # POLICY BOUNDARY: prefetch_hint stays strictly from P4ConformalCtwPlanner.
+            summary["target_ranker_backend"] = TARGET_RANKER_BACKEND
+            summary["target_slot_candidates"] = list(p5_candidates)
+            summary["display_notice"] = notice
         return p4_signal, summary
 
     def _now(self) -> float | None:
