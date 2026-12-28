@@ -254,6 +254,12 @@ def exclusive_descriptor_lock(descriptor, path, *, timeout=30.0, poll_interval=0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 holder = read_owner(path, directory_fd=directory_fd)
+                if holder is None:
+                    if _try_lock(descriptor):
+                        acquired = True
+                        owner = _publish_owner(path, purpose, directory_fd=directory_fd)
+                        break
+                    holder = read_owner(path, directory_fd=directory_fd)
                 detail = f"; holder={json.dumps(holder, sort_keys=True)}" if holder else "; holder=unknown"
                 raise LockTimeout(f"could not acquire {path} within {timeout:.1f}s{detail}", holder=holder)
             time.sleep(min(poll_interval, remaining))
