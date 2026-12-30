@@ -518,9 +518,8 @@ MAX_REQUEST_BYTES = max(1, min(16 * 1024 * 1024, _env_int(
 # the wait; it does not fire during generation, because a long model call
 # performs no socket operation. Total head/body read deadlines: adapters/http_request_deadline.py.
 REQUEST_TIMEOUT_SECONDS = max(5, _env_int("SONDER_REQUEST_TIMEOUT_SECONDS", 60))
-# Bound blocking SSE writes independently of header/body reads.  The stream is
-# emitted only after generation has completed, so this never shortens a model
-# call; it limits an idle client that stops accepting the response.
+# Bound blocking SSE writes (including live deltas and keep-alives) to a
+# slow client. The inference gateway owns the upstream generation timers.
 STREAM_IDLE_TIMEOUT_SECONDS = max(1, _env_int(
     "SONDER_STREAM_IDLE_TIMEOUT_SECONDS", REQUEST_TIMEOUT_SECONDS
 ))
@@ -3546,15 +3545,15 @@ class Handler(DeadlineRequestMixin, BaseHTTPRequestHandler):
             early.stop()
             server.ollama_pool.clear_queue_wait()
 
-    def _end_early_stream_with_error(self, message, error_type, code, model):
+    def _end_early_stream_with_error(self, message, error_type, code, model, *, timeout_kind=None):
         return _chat_routes.end_early_stream_with_error(
-            self, _SERVE_MOD, message, error_type, code, model,
+            self, _SERVE_MOD, message, error_type, code, model, timeout_kind=timeout_kind,
         )
 
     def _send_stream_terminal_error(self, iid, model, *, message=None,
-                                    error_type="server_error", code="STREAM_INTERRUPTED"):
+                                    error_type="server_error", code="STREAM_INTERRUPTED", timeout_kind=None):
         return _chat_routes.send_stream_terminal_error(
-            self, iid, model, message=message, error_type=error_type, code=code,
+            self, iid, model, message=message, error_type=error_type, code=code, timeout_kind=timeout_kind,
         )
 
 

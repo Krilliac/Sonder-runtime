@@ -5,6 +5,7 @@ actually runs it (optionally with an appended assertion-based check) in a
 subprocess, so pass/fail is grounded in real execution rather than a model's
 own say-so.
 """
+import ast
 import contextlib
 import os
 import re
@@ -18,7 +19,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import sonder_logging
 
-_CODE_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
+_FENCE_START_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+_MARKDOWN_LINE_RE = re.compile(r"\r\n|\r|\n")
 _FILE_INFO_RE = re.compile(r"(?:^|\s)(?:file|path)\s*[:=]\s*([^\s`]+)", re.IGNORECASE)
 _FILE_FIRST_LINE_RE = re.compile(
     r"^\s*(?://|#|<!--)\s*(?:file|path)\s*[:=]\s*([^\s<]+)\s*(?:-->)?\s*$",
@@ -31,6 +33,7 @@ _MAX_INLINE_RUNNER_CHARS = 24_000
 RUNNABLE_FENCE_LANGS = {
     "py": "python",
     "python": "python",
+    "python3": "python",
     "js": "javascript",
     "node": "javascript",
     "javascript": "javascript",
@@ -135,6 +138,82 @@ _LANG_FENCE = {
 }
 
 
+def _code_blocks(text):
+    """Collect closed Markdown fences without matching delimiters inside code.
+
+    A closer must use the opening marker and at least its width. Strip only
+    the opening fence's optional indentation, preserving Python body nesting.
+    """
+    blocks = []
+    opening = None
+    body = []
+    # str.splitlines() also splits Unicode separators inside source literals.
+    for line in _MARKDOWN_LINE_RE.split(text or ""):
+        if opening is None:
+            match = _FENCE_START_RE.fullmatch(line)
+            if match is None:
+                continue
+            indent, marker, info = match.groups()
+            if marker[0] == "`" and "`" in info:
+                continue
+            opening = (len(indent), marker, info.strip())
+            body = []
+            continue
+        indent, marker, info = opening
+        candidate = line.lstrip(" ")
+        if len(line) - len(candidate) <= 3:
+            closer = candidate.rstrip(" \t")
+            if len(closer) >= len(marker) and set(closer) == {marker[0]}:
+                blocks.append((info, "\n".join(body).strip()))
+                opening = None
+                continue
+        remove = min(indent, len(line) - len(line.lstrip(" ")))
+        body.append(line[remove:])
+    return blocks
+
+
+def _unfenced_python(text):
+    """Recognize a complete Python response, without executing or slicing it.
+
+    Fallback is deliberately limited to responses with a Python statement or
+    print call, optionally preceded by a module docstring. Bare prose, shell
+    commands, literals and incomplete fences are not executable candidates.
+    Parsing never imports generated modules.
+    """
+    code = (text or "").strip()
+    if not code or len(code) > 256 * 1024 or _looks_like_shell_block(code):
+        return None
+    if any(_FENCE_START_RE.fullmatch(line) for line in _MARKDOWN_LINE_RE.split(code)):
+        return None
+    try:
+        tree = ast.parse(code, mode="exec")
+        # ast.parse alone accepts return/break outside their required context.
+        compile(tree, "<sonder-unfenced>", "exec")
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return None
+    statements = (
+        ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef,
+        ast.ClassDef, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For,
+        ast.AsyncFor, ast.While, ast.If, ast.With, ast.AsyncWith, ast.Try,
+        ast.Assert, ast.Raise, ast.Delete,
+    )
+    has_signature = False
+    for index, node in enumerate(tree.body):
+        if (index == 0 and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            continue
+        if isinstance(node, statements):
+            has_signature = True
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            call = node.value
+            if isinstance(call.func, ast.Name) and call.func.id == "print":
+                has_signature = True
+        else:
+            return None
+    return code if has_signature else None
+
+
 def extract_code_block(text, language=None):
     """Return the best runnable code block from a model response.
 
@@ -144,7 +223,7 @@ def extract_code_block(text, language=None):
     """
     blocks = [
         ((lang or "").strip().lower(), body.strip())
-        for lang, body in _CODE_BLOCK_RE.findall(text or "")
+        for lang, body in _code_blocks(text)
     ]
     if language is None:
         for lang, code in reversed(blocks):
@@ -173,11 +252,12 @@ def extract_runnable_code_block(text):
 
     Unlike extract_code_block(), this accepts non-Python runnable fences for the
     user-facing /run command. Bare fences are treated as Python unless they look
-    like shell commands.
+    like shell commands. A complete, recognizable unfenced Python response is
+    accepted only when there are no closed fences.
     """
     blocks = [
         ((lang or "").strip(), body.strip())
-        for lang, body in _CODE_BLOCK_RE.findall(text or "")
+        for lang, body in _code_blocks(text)
     ]
     for info, body in reversed(blocks):
         language = _fence_language(info)
@@ -186,6 +266,10 @@ def extract_runnable_code_block(text):
     for info, body in reversed(blocks):
         if not (info or "").strip() and not _looks_like_shell_block(body):
             return {"language": "python", "code": body}
+    if not blocks:
+        code = _unfenced_python(text)
+        if code is not None:
+            return {"language": "python", "code": code}
     return None
 
 
@@ -219,7 +303,7 @@ def extract_project_files(text):
       ```
     """
     files = []
-    for info, body in _CODE_BLOCK_RE.findall(text or ""):
+    for info, body in _code_blocks(text):
         path, content = _path_from_fence(info, body)
         if path:
             files.append({"path": path.strip(), "content": content.strip()})
