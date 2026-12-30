@@ -506,3 +506,66 @@ def test_nightly_cleans_lock_when_locked_run_raises(tmp_path, monkeypatch, failu
     assert not (state / "nightly.lock").exists()
     log = next((state / "nightly-logs").glob("*.log")).read_text(encoding="utf-8")
     assert "nightly run failed" in log
+
+
+def test_nightly_preflight_detects_missing_required_module(monkeypatch):
+    real_find_spec = nightly_self_improve.importlib.util.find_spec
+
+    def broken_find_spec(name, *args, **kwargs):
+        if name == "sonder_paths":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(nightly_self_improve.importlib.util, "find_spec", broken_find_spec)
+    monkeypatch.setattr(sys, "argv", ["nightly_self_improve.py", "--preflight"])
+
+    assert nightly_self_improve.main() == 1
+
+
+def test_nightly_and_selfmod_entrypoints_resolve_runtime_without_pythonpath(tmp_path):
+    import os
+    import subprocess
+
+    repo_root = Path(nightly_self_improve.__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["SONDER_HOME"] = str(tmp_path / "home")
+
+    preflight = subprocess.run(
+        [sys.executable, "-B", str(repo_root / "scripts" / "nightly_self_improve.py"), "--preflight"],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert preflight.returncode == 0, preflight.stderr or preflight.stdout
+    assert "nightly preflight ok" in preflight.stdout
+
+    oracle_help = subprocess.run(
+        [sys.executable, "-B", str(repo_root / "scripts" / "selfmod_oracle.py"), "--help"],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert oracle_help.returncode == 0, oracle_help.stderr
+
+    cheat_import = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import runpy; runpy.run_path('scripts/selfmod_cheat_trials.py'); import sonder_paths, durable_locks, lesson_pruner",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert cheat_import.returncode == 0, cheat_import.stderr

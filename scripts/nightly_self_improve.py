@@ -46,6 +46,7 @@ entrypoint is ``scripts/run-nightly.ps1``.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
 import json
 import os
@@ -57,7 +58,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_REPO_ROOT))
+for _candidate in (str(_REPO_ROOT / "runtime"), str(_REPO_ROOT)):
+    if _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
 _HELD_NIGHTLY_LOCKS = {}
 
 _WORKSPACE_CONFIG_FILES = (
@@ -129,8 +132,28 @@ def _bind_ollama_pool_from_config(config_path: Path | None = None) -> tuple[str,
     return tuple(bound)
 
 
+_REQUIRED_NIGHTLY_MODULES = (
+    "sonder_paths",
+    "durable_locks",
+    "lesson_pruner",
+    "server",
+    "nightly_selfmod",
+)
+
+
 def _preflight(root: Path | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Validate and bind nightly checkout settings without opening runtime state."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    missing = [
+        name for name in _REQUIRED_NIGHTLY_MODULES
+        if importlib.util.find_spec(name) is None
+    ]
+    if missing:
+        raise ModuleNotFoundError(
+            "missing required nightly module(s): " + ", ".join(missing)
+        )
     rebound = _bind_workspace_config_paths(root or _REPO_ROOT)
     workers_bound = _bind_ollama_pool_from_config()
     return rebound, workers_bound
