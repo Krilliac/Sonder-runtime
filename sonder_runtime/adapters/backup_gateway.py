@@ -74,6 +74,12 @@ class LegacyBackupGateway:
         logger.debug(f"backup list target={target!r}")
         return self._implementation().list_backups(target)
 
+    def recent_runs(self, limit: int = 10, *, operations=None, redact_paths: bool = False):
+        logger.debug(f"backup recent_runs limit={limit!r}")
+        return self._implementation().recent_backup_runs(
+            limit=limit, operations=operations, redact_paths=redact_paths
+        )
+
     def prune(self, target, *, keep):
         logger.debug(f"backup prune target={target!r} keep={keep}")
         logger.info(f"backup prune started target={target!r}, keep={keep}")

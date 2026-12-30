@@ -738,13 +738,15 @@ def new_id():
 
 
 def _clean_token_count(value):
-    if value is None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not value.is_integer():
         return None
     try:
         value = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return value if value >= 0 else None
+    return value if 0 <= value < (1 << 63) else None
 
 
 def _estimate_tokens_from_chars(chars):
@@ -774,10 +776,17 @@ def log_interaction(conn, interaction_id, task, retrieved_ctx, response, tier,
     safe_task = _redact_text_for_storage(task)
     safe_retrieved_ctx = _redact_text_for_storage(retrieved_ctx)
     safe_response = _redact_text_for_storage(response)
-    tokens_in = _clean_token_count(tokens_in)
-    tokens_out = _clean_token_count(tokens_out)
-    if token_source is None and (tokens_in is not None or tokens_out is not None):
-        token_source = "provided"
+    # Check absence before cleaning: invalid provider values are not missing usage.
+    if tokens_in is None and tokens_out is None and token_source is None:
+        tokens_in, tokens_out = estimate_interaction_tokens(
+            safe_task, safe_retrieved_ctx, safe_response
+        )
+        token_source = "estimated"
+    else:
+        tokens_in = _clean_token_count(tokens_in)
+        tokens_out = _clean_token_count(tokens_out)
+        if token_source is None and (tokens_in is not None or tokens_out is not None):
+            token_source = "provided"
     if task_embedding is not None:
         actual_dimension, blob_error = _embedding_blob_integrity(task_embedding)
         if blob_error is not None:

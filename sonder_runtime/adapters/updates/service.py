@@ -1178,6 +1178,28 @@ def _open_exclusive_new_file(
         raise
 
 
+def _read_validator_sidecar(path: str, *, confined_dir: str) -> dict:
+    """Bound both the initial size and the bytes read if the file grows."""
+    fd, st = _open_existing_single_link_read(
+        path, "validator sidecar", confined_dir=confined_dir
+    )
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            if st.st_size > 65_536:
+                raise UpdateError("validator sidecar exceeds inspection limit")
+            raw = stream.read(65_537)
+        if len(raw) > 65_536:
+            raise UpdateError("validator sidecar exceeds inspection limit")
+        parsed = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _atomic_write_sidecar(
     sidecar_path: str,
     payload: dict[str, str],
@@ -1348,6 +1370,9 @@ def resumable_download(
                 if os.path.lexists(legacy_sidecar):
                     os.unlink(legacy_sidecar)
                 raise UpdateError("partial download exceeds signed length")
+            migrate_validators = not os.path.lexists(sidecar_real) and os.path.lexists(legacy_sidecar)
+            if migrate_validators:
+                legacy_val_obj = _read_validator_sidecar(legacy_sidecar, confined_dir=dest_parent)
             migrated_fd, _migrated_st = _open_exclusive_new_file(
                 partial_real, "partial download", confined_dir=staging_dir
             )
@@ -1381,21 +1406,8 @@ def resumable_download(
                 os.unlink(legacy_sidecar)
             raise UpdateError("partial download exceeds signed length")
         os.unlink(legacy_partial)
-        if not os.path.lexists(sidecar_real) and os.path.lexists(legacy_sidecar):
-            ls_fd, _ls_st = _open_existing_single_link_read(
-                legacy_sidecar, "validator sidecar", confined_dir=dest_parent
-            )
-            legacy_val_obj = None
-            try:
-                with os.fdopen(ls_fd, "r", encoding="utf-8") as lsf:
-                    ls_fd = -1
-                    legacy_val_obj = json.loads(lsf.read(65_536))
-            except (OSError, ValueError):
-                legacy_val_obj = None
-            finally:
-                if ls_fd >= 0:
-                    os.close(ls_fd)
-            if isinstance(legacy_val_obj, dict):
+        if migrate_validators and not os.path.lexists(sidecar_real):
+            if legacy_val_obj:
                 _atomic_write_sidecar(
                     sidecar_real, legacy_val_obj, parent_identity=staging_identity
                 )
@@ -1404,14 +1416,7 @@ def resumable_download(
 
     prior_validators = {}
     if os.path.lexists(sidecar_real):
-        vfd, _vst = _open_existing_single_link_read(
-            sidecar_real, "validator sidecar", confined_dir=staging_dir
-        )
-        try:
-            with os.fdopen(vfd, "r", encoding="utf-8") as vf:
-                prior_validators = json.loads(vf.read())
-        except (OSError, ValueError):
-            prior_validators = {}
+        prior_validators = _read_validator_sidecar(sidecar_real, confined_dir=staging_dir)
 
     have = 0
     if os.path.lexists(partial_real):

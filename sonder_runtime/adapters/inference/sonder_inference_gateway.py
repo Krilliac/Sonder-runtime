@@ -1421,8 +1421,11 @@ class SonderInferenceConfig:
 
 def normalize_base_url(value: str) -> str:
     """Validate an Inference base URL; map bind-all addresses to loopback."""
-    raw = str(value or "").strip()
-    parts = urlsplit_or_none(raw)
+    raw = str(value or "")
+    # Both strip() and urlsplit() can silently discard raw controls.
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+        raise InvalidInput("sonder-inference base URL contains a control character")
+    parts = urlsplit_or_none(raw.strip())
     if parts is None:
         raise InvalidInput(
             "sonder-inference base URL %r is not a valid URL" % redact_url(raw)
@@ -2164,20 +2167,45 @@ class BatchPlannerPreemptionProjection:
 
 @dataclass(frozen=True, slots=True)
 class BatchPlannerEstimatorProjection:
-    """Closed typed projection of SI Wave-15U ``batch_planner`` cost-estimator telemetry."""
+    """Closed typed projection of SI Wave-15U / Wave-16C ``batch_planner`` cost-model & spec-transition telemetry."""
 
     total_samples: int
     decode_samples: int
     mixed_samples: int
     last_observed_ms: float
+    base_ms: float | None = None
+    ms_per_decode_token: float | None = None
+    ms_per_kv_ktoken: float | None = None
+    spec_batch_suspends: int | None = None
+    spec_permanently_disabled_slots: int | None = None
+    spec_max_low_concurrency_steps: int | None = None
+    spec_reactivations: int | None = None
+    spec_last_suspend_reason: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "estimator_total_samples": self.total_samples,
             "estimator_decode_samples": self.decode_samples,
             "estimator_mixed_samples": self.mixed_samples,
             "estimator_last_observed_ms": self.last_observed_ms,
         }
+        if self.base_ms is not None:
+            out["estimator_base_ms"] = float(self.base_ms)
+        if self.ms_per_decode_token is not None:
+            out["estimator_ms_per_decode_token"] = float(self.ms_per_decode_token)
+        if self.ms_per_kv_ktoken is not None:
+            out["estimator_ms_per_kv_ktoken"] = float(self.ms_per_kv_ktoken)
+        if self.spec_batch_suspends is not None:
+            out["spec_batch_suspends"] = self.spec_batch_suspends
+        if self.spec_permanently_disabled_slots is not None:
+            out["spec_permanently_disabled_slots"] = self.spec_permanently_disabled_slots
+        if self.spec_max_low_concurrency_steps is not None:
+            out["spec_max_low_concurrency_steps"] = self.spec_max_low_concurrency_steps
+        if self.spec_reactivations is not None:
+            out["spec_reactivations"] = self.spec_reactivations
+        if self.spec_last_suspend_reason is not None:
+            out["spec_last_suspend_reason"] = self.spec_last_suspend_reason
+        return out
 
 
 _MAX_MOE_ROUTING_EVENT_NODES = 240
@@ -2472,6 +2500,12 @@ def parse_batch_planner_preemption(
     raw = diag.get("batch_planner")
     if not isinstance(raw, Mapping):
         return None
+    recompute_keys = (
+        "last_preemption_recompute_cost_us", "last_preemption_recompute_us", "last_recompute_us",
+    )
+    spill_keys = (
+        "last_preemption_spill_cost_us", "last_preemption_spill_us", "last_spill_us",
+    )
     known_keys = (
         "active_preemptions",
         "active",
@@ -2481,10 +2515,8 @@ def parse_batch_planner_preemption(
         "preemption_recomputes",
         "recompute_count",
         "recomputes",
-        "last_preemption_recompute_us",
-        "last_recompute_us",
-        "last_preemption_spill_us",
-        "last_spill_us",
+        *recompute_keys,
+        *spill_keys,
         "last_preemption_used_spill",
         "last_used_spill",
         "last_preemption_victim_action",
@@ -2501,10 +2533,17 @@ def parse_batch_planner_preemption(
     )
     if active is None or spills is None or recomputes is None:
         return None
-    last_recompute_raw = raw.get("last_preemption_recompute_us", raw.get("last_recompute_us"))
-    last_recompute_us = None if last_recompute_raw is None else _as_nonneg_float(last_recompute_raw)
-    last_spill_raw = raw.get("last_preemption_spill_us", raw.get("last_spill_us"))
-    last_spill_us = None if last_spill_raw is None else _as_nonneg_float(last_spill_raw)
+
+    def cost_us(keys: tuple[str, ...]) -> float | None:
+        # An explicit null is not permission to use a stale alias. Compare
+        # before rounding to float so distinct large integer costs disagree.
+        values = [raw[k] for k in keys if k in raw]
+        if not values or any(_as_nonneg_float(v) is None or v != values[0] for v in values):
+            return None
+        return float(values[0])
+
+    last_recompute_us = cost_us(recompute_keys)
+    last_spill_us = cost_us(spill_keys)
     last_used_spill_raw = raw.get("last_preemption_used_spill", raw.get("last_used_spill"))
     last_used_spill = last_used_spill_raw if type(last_used_spill_raw) is bool else None
     last_action_raw = raw.get("last_preemption_victim_action", raw.get("last_victim_action"))
@@ -2530,12 +2569,69 @@ _BATCH_PLANNER_ESTIMATOR_KEYS: tuple[str, ...] = (
     "estimator_mixed_samples",
     "estimator_last_observed_ms",
 )
+_ESTIMATOR_MS_CEILING: float = 1e305
+_SPEC_SUSPEND_REASONS: frozenset[str] = frozenset({
+    "none",
+    "multi_request_batch",
+    "pending_request",
+    "exclusive_pending",
+    "cancelled",
+    "architecture_unsupported",
+    "mtp_state_drifted",
+    "budget_too_small",
+    "cooldown_active",
+    "verify_cost_regression",
+    "slot_invalidated",
+    "history_out_of_sync",
+    "unknown",
+})
+
+
+def _as_estimator_ms(val: object) -> float | None:
+    fval = _as_nonneg_float(val)
+    if fval is None or fval >= _ESTIMATOR_MS_CEILING:
+        return None
+    return 0.0 if fval == 0.0 else fval
+
+
+def _read_optional_estimator_ms(
+    raw: Mapping[str, object],
+    key: str,
+) -> tuple[bool, float | None]:
+    if key not in raw:
+        return True, None
+    parsed = _as_estimator_ms(raw[key])
+    if parsed is None:
+        return False, None
+    return True, parsed
+
+
+def _read_optional_safe_int_alias(
+    raw: Mapping[str, object],
+    primary: str,
+    alias: str,
+) -> tuple[bool, int | None]:
+    if primary in raw:
+        val = _as_nonneg_safe_int(raw[primary])
+        if val is None:
+            return False, None
+        if alias in raw:
+            alias_val = _as_nonneg_safe_int(raw[alias])
+            if alias_val is None or alias_val != val:
+                return False, None
+        return True, val
+    if alias in raw:
+        alias_val = _as_nonneg_safe_int(raw[alias])
+        if alias_val is None:
+            return False, None
+        return True, alias_val
+    return True, None
 
 
 def parse_batch_planner_estimator(
     document: Mapping[str, object] | None,
 ) -> BatchPlannerEstimatorProjection | None:
-    """Parse closed typed SI Wave-15U ``batch_planner`` cost-estimator metrics."""
+    """Parse closed typed SI Wave-15U / Wave-16C ``batch_planner`` cost-estimator & spec-transition metrics."""
     diag = _select_backend_diagnostics(document)
     if diag is None:
         return None
@@ -2549,16 +2645,58 @@ def parse_batch_planner_estimator(
     mixed_samples = _as_nonneg_safe_int(raw["estimator_mixed_samples"])
     if total_samples is None or decode_samples is None or mixed_samples is None:
         return None
-    last_observed_ms = _as_nonneg_float(raw["estimator_last_observed_ms"])
+    last_observed_ms = _as_estimator_ms(raw["estimator_last_observed_ms"])
     if last_observed_ms is None:
         return None
-    if last_observed_ms == 0.0:
-        last_observed_ms = 0.0
+
+    ok_base, base_ms = _read_optional_estimator_ms(raw, "estimator_base_ms")
+    ok_dec_tok, dec_tok_ms = _read_optional_estimator_ms(
+        raw, "estimator_ms_per_decode_token"
+    )
+    ok_kv_ktok, kv_ktok_ms = _read_optional_estimator_ms(
+        raw, "estimator_ms_per_kv_ktoken"
+    )
+    if not (ok_base and ok_dec_tok and ok_kv_ktok):
+        return None
+
+    spec_batch_suspends: int | None = None
+    if "spec_batch_suspends" in raw:
+        spec_batch_suspends = _as_nonneg_safe_int(raw["spec_batch_suspends"])
+        if spec_batch_suspends is None:
+            return None
+
+    ok_perm, spec_permanently_disabled_slots = _read_optional_safe_int_alias(
+        raw, "spec_permanently_disabled_slots", "spec_permanently_disabled"
+    )
+    ok_low, spec_max_low_concurrency_steps = _read_optional_safe_int_alias(
+        raw, "spec_max_low_concurrency_steps", "spec_low_concurrency_steps"
+    )
+    ok_react, spec_reactivations = _read_optional_safe_int_alias(
+        raw, "spec_reactivations", "spec_reactivation_count"
+    )
+    if not (ok_perm and ok_low and ok_react):
+        return None
+
+    spec_last_suspend_reason: str | None = None
+    if "spec_last_suspend_reason" in raw:
+        raw_reason = raw["spec_last_suspend_reason"]
+        if type(raw_reason) is not str or raw_reason not in _SPEC_SUSPEND_REASONS:
+            return None
+        spec_last_suspend_reason = raw_reason
+
     return BatchPlannerEstimatorProjection(
         total_samples=total_samples,
         decode_samples=decode_samples,
         mixed_samples=mixed_samples,
         last_observed_ms=last_observed_ms,
+        base_ms=base_ms,
+        ms_per_decode_token=None if dec_tok_ms is None else float(dec_tok_ms),
+        ms_per_kv_ktoken=None if kv_ktok_ms is None else float(kv_ktok_ms),
+        spec_batch_suspends=spec_batch_suspends,
+        spec_permanently_disabled_slots=spec_permanently_disabled_slots,
+        spec_max_low_concurrency_steps=spec_max_low_concurrency_steps,
+        spec_reactivations=spec_reactivations,
+        spec_last_suspend_reason=spec_last_suspend_reason,
     )
 
 
@@ -3968,8 +4106,9 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
     def _display_node_health(self) -> dict[str, dict[str, object]]:
         """``node_health_status`` re-keyed by display URL (no remote paths)."""
+        now = self._monotonic()
         shown: dict[str, dict[str, object]] = {}
-        for raw_key, verdict in self.node_health_status().items():
+        for raw_key, verdict in self._node_health_gate.status(now=now).items():
             label = _display_endpoint_key(raw_key)
             if label in shown:
                 n = 2
@@ -3978,6 +4117,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 label = "%s#%d" % (label, n)
             row = dict(verdict)
             row["endpoint"] = label
+            row["degraded"] = self._node_health_gate.is_degraded(raw_key, now=now)
             shown[label] = row
         return shown
 
@@ -8635,6 +8775,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
 __all__ = [
     "API_VERSION",
+    "_error_document_fields",
     "CORRELATION_VALUE",
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",

@@ -35,6 +35,7 @@ from sonder_runtime.domain.projects.play_plan import (
     LaunchPlan,
     approval_digest,
     build_play_plan,
+    build_smoke_plan,
 )
 
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -489,6 +490,7 @@ class ProjectPlayService:
         project_rel: str,
         manifest: ProjectManifest | None = None,
         platform: str = "windows",
+        smoke: bool = False,
     ) -> tuple[LaunchPlan, str, str, str, str]:
         proj_real = self._resolve_project_dir(project_rel)
         resolved_manifest = manifest
@@ -519,7 +521,10 @@ class ProjectPlayService:
                 reasons = "; ".join(issue.reason for issue in parsed.errors[:4])
                 raise ValueError(f"invalid project manifest: {reasons}")
             resolved_manifest = parsed.manifest
-        plan_result = build_play_plan(resolved_manifest, platform=platform)
+        plan_result = (
+            build_smoke_plan(resolved_manifest, platform=platform)
+            if smoke else build_play_plan(resolved_manifest, platform=platform)
+        )
         if not plan_result.ok or plan_result.plan is None:
             raise ValueError(plan_result.refusal or "project play plan refused")
         plan = plan_result.plan
@@ -533,7 +538,28 @@ class ProjectPlayService:
             argv=plan.argv,
             cwd=resolved_cwd,
         )
+        if smoke:
+            # The base digest binds project, content, executable, full argv and
+            # resolved cwd. Canonical plan JSON adds purpose, relative cwd and
+            # sorted environment, but omits the smoke timeout.
+            payload = f"project_smoke\0{digest}\0{plan.timeout_s}\0{plan.canonical_json(resolved_exe)}"
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         return plan, content_hash, digest, resolved_exe, resolved_cwd
+
+    def prepare_smoke_approval_digest(
+        self,
+        *,
+        project_id: str,
+        project_rel: str,
+        manifest: ProjectManifest | None = None,
+        platform: str = "windows",
+    ) -> tuple[LaunchPlan, str, str]:
+        """Prepare an offline smoke approval only. It cannot authorize ordinary Play."""
+        plan, content_hash, digest, _exe, _cwd = self._prepare_resolved(
+            project_id=project_id, project_rel=project_rel, manifest=manifest,
+            platform=platform, smoke=True,
+        )
+        return plan, content_hash, digest
 
     def prepare_approval_digest(
         self,

@@ -149,11 +149,19 @@ def generate_batch(
     )
     if _out_plan is not None:
         _out_plan.append(effective_plan)
+    try:
+        effective_plan.restore_input_order(items)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from exc
     if not items:
         return ()
     stopped = _control_error(context)
     if stopped is not None:
-        return tuple(ModelBatchOutcome(error=stopped) for _ in items)
+        return tuple(
+            effective_plan.restore_input_order(
+                [ModelBatchOutcome(error=stopped) for _ in items]
+            )
+        )
 
     def invoke(request: ModelRequest) -> ModelBatchOutcome:
         try:
@@ -167,7 +175,7 @@ def generate_batch(
             return ModelBatchOutcome(error=InternalFailure("model batch request failed unexpectedly"))
 
     schedule = effective_plan.scheduled_indices
-    outcomes: list[ModelBatchOutcome | None] = [None] * len(items)
+    scheduled_outcomes: list[ModelBatchOutcome | None] = [None] * len(schedule)
     pending = {}
     schedule_pos = 0
     try:
@@ -180,7 +188,7 @@ def generate_batch(
                     stopped = _control_error(context)
                     if stopped is not None:
                         for pos in range(schedule_pos, len(schedule)):
-                            outcomes[schedule[pos]] = ModelBatchOutcome(error=stopped)
+                            scheduled_outcomes[pos] = ModelBatchOutcome(error=stopped)
                         schedule_pos = len(schedule)
                         break
                     orig_index = schedule[schedule_pos]
@@ -188,37 +196,38 @@ def generate_batch(
                         future = pool.submit(copy_context().run, invoke, items[orig_index])
                     except Exception:
                         for pos in range(schedule_pos, len(schedule)):
-                            outcomes[schedule[pos]] = ModelBatchOutcome(
+                            scheduled_outcomes[pos] = ModelBatchOutcome(
                                 error=InternalFailure("model batch worker admission failed"),
                             )
                         schedule_pos = len(schedule)
                         break
-                    pending[future] = orig_index
+                    pending[future] = schedule_pos
                     schedule_pos += 1
                 if pending:
                     completed, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
                     for future in completed:
-                        orig_index = pending.pop(future)
+                        done_pos = pending.pop(future)
                         try:
-                            outcomes[orig_index] = future.result()
+                            scheduled_outcomes[done_pos] = future.result()
                         except Exception:
-                            outcomes[orig_index] = ModelBatchOutcome(
+                            scheduled_outcomes[done_pos] = ModelBatchOutcome(
                                 error=InternalFailure(
                                     "model batch worker failed before publishing its result",
                                 ),
                             )
     except Exception:
-        for index, outcome in enumerate(outcomes):
+        for pos, outcome in enumerate(scheduled_outcomes):
             if outcome is None:
-                outcomes[index] = ModelBatchOutcome(
+                scheduled_outcomes[pos] = ModelBatchOutcome(
                     error=InternalFailure("model batch worker ownership unavailable"),
                 )
-    return tuple(
+    resolved_scheduled = [
         outcome
         if outcome is not None
         else ModelBatchOutcome(error=InternalFailure("model batch result unavailable"))
-        for outcome in outcomes
-    )
+        for outcome in scheduled_outcomes
+    ]
+    return tuple(effective_plan.restore_input_order(resolved_scheduled))
 
 
 def generate_batch_with_plan(
