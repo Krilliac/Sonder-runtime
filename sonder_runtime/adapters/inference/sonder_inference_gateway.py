@@ -57,7 +57,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -292,6 +292,9 @@ DEFAULT_MODEL = "default"
 # documents a keep-alive cadence), so no idle value is safe to impose.
 DEFAULT_STREAM_IDLE_SECONDS = 0.0
 DEFAULT_STREAM_FIRST_CONTENT_SECONDS = 0.0
+# Zero inherits the ordinary call ceiling. A longer stream opts into a
+# rolling model-progress limit while retaining a finite outer deadline.
+DEFAULT_STREAM_TOTAL_SECONDS = 0.0
 MAX_STREAM_STALL_SECONDS = 86_400.0
 DEFAULT_HEALTH_TTL_SECONDS = 5.0
 HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
@@ -332,6 +335,7 @@ ENV_API_KEY_FILE = "SONDER_INFERENCE_API_KEY_FILE"
 ENV_ALLOW_REMOTE = "SONDER_ALLOW_REMOTE_INFERENCE"
 ENV_READY_FILE = "SONDER_INFERENCE_READY_FILE"
 ENV_TIMEOUT = "SONDER_INFERENCE_TIMEOUT_SECONDS"
+ENV_STREAM_TOTAL = "SONDER_INFERENCE_STREAM_TOTAL_TIMEOUT_SECONDS"
 ENV_STREAM_IDLE = "SONDER_INFERENCE_STREAM_IDLE_TIMEOUT_SECONDS"
 ENV_STREAM_FIRST_CONTENT = "SONDER_INFERENCE_STREAM_FIRST_CONTENT_TIMEOUT_SECONDS"
 ENV_HEALTH_TTL = "SONDER_INFERENCE_HEALTH_TTL_SECONDS"
@@ -1364,6 +1368,7 @@ class SonderInferenceConfig:
     max_inflight: int = 1
     embed_model: str = ""
     rerank_model: str = ""
+    stream_total_seconds: float = DEFAULT_STREAM_TOTAL_SECONDS
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_url", normalize_base_url(self.base_url))
@@ -1393,12 +1398,14 @@ class SonderInferenceConfig:
         object.__setattr__(self, "tier_models", MappingProxyType(tiers))
         if not 0.0 < float(self.timeout_seconds) <= 86_400.0:
             raise InvalidInput("%s must be in (0, 86400]" % ENV_TIMEOUT)
-        for value, name in ((self.stream_idle_seconds, ENV_STREAM_IDLE),
+        for value, name in ((self.stream_total_seconds, ENV_STREAM_TOTAL),
+                            (self.stream_idle_seconds, ENV_STREAM_IDLE),
                             (self.stream_first_content_seconds, ENV_STREAM_FIRST_CONTENT)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not (
                 0.0 <= float(value) <= MAX_STREAM_STALL_SECONDS
             ):
-                raise InvalidInput("%s must be in [0, 86400] (0 disables it)" % name)
+                zero = "inherits the call timeout" if name == ENV_STREAM_TOTAL else "disables it"
+                raise InvalidInput("%s must be in [0, 86400] (0 %s)" % (name, zero))
         if not 0.0 <= float(self.health_ttl_seconds) <= 3_600.0:
             raise InvalidInput("%s must be in [0, 3600]" % ENV_HEALTH_TTL)
         if not 0.0 < float(self.health_timeout_seconds) <= 6.0:
@@ -1896,6 +1903,7 @@ def config_from_env(env: Mapping[str, str] | None = None) -> SonderInferenceConf
         api_key=resolve_api_key(source),
         allow_remote=allow_remote_raw == "1",
         timeout_seconds=_parse_float(source, ENV_TIMEOUT, DEFAULT_TIMEOUT_SECONDS),
+        stream_total_seconds=_parse_float(source, ENV_STREAM_TOTAL, DEFAULT_STREAM_TOTAL_SECONDS),
         stream_idle_seconds=_parse_float(source, ENV_STREAM_IDLE, DEFAULT_STREAM_IDLE_SECONDS),
         stream_first_content_seconds=_parse_float(
             source, ENV_STREAM_FIRST_CONTENT, DEFAULT_STREAM_FIRST_CONTENT_SECONDS),
@@ -6505,12 +6513,15 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             or getattr(live, "any_forwarded", False)
         )
 
-    def _post_with_transient_retry(self, payload, cfg, settings, context, live) -> dict:
+    def _post_with_transient_retry(self, payload, cfg, settings, context, live, *, deadline) -> dict:
         # All attempts and the backoffs share one transport budget. ``busy_timeout``
         # gets one retry; ``preempted`` up to PREEMPT_MAX_RETRIES with a doubling,
         # jittered wait (same priority class). Only an HTTP error before SSE content, or an
         # error event before any delta, is ever replayed.
-        deadline = self._monotonic() + self._call_timeout(settings, context)
+        streaming = live is not None and payload.get("stream") is True
+        extended = streaming and settings.stream_total_seconds > settings.timeout_seconds
+        progress = settings.timeout_seconds if extended else 0.0
+        first = settings.stream_first_content_seconds
         busy_retried = False
         preempt_retries = 0
         # 1-based number of the send being made; the due retry's reason code and
@@ -6520,7 +6531,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         attempt = 0
         retry: tuple[str, float] | None = None
         while True:
-            timeout = min(self._call_timeout(settings, context), deadline - self._monotonic())
+            timeout = min(self._call_timeout(settings, context, streaming=streaming),
+                          deadline - self._monotonic())
             if timeout <= 0:
                 raise DeadlineExceeded("sonder-inference retry budget exhausted")
             attempt += 1
@@ -6530,9 +6542,15 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 retry = None
             failure: SonderInferenceBusyTimeout | SonderInferencePreempted
             try:
-                with trust_scope(settings.ca_bundle), stall_limits(
-                    settings.stream_idle_seconds, settings.stream_first_content_seconds,
-                    idle_setting=ENV_STREAM_IDLE, first_content_setting=ENV_STREAM_FIRST_CONTENT,
+                with (
+                    trust_scope(settings.ca_bundle),
+                    connect_timeout_scope(progress) if extended else nullcontext(),
+                    stall_limits(
+                        settings.stream_idle_seconds, first or progress,
+                        idle_setting=ENV_STREAM_IDLE,
+                        first_content_setting=ENV_TIMEOUT if extended and not first else ENV_STREAM_FIRST_CONTENT,
+                        progress=progress, progress_setting=ENV_TIMEOUT,
+                    ),
                 ):
                     return self._post("/v1/chat/completions", payload, cfg, timeout, context=context)
             except SonderInferenceBusyTimeout as exc:
@@ -6570,9 +6588,11 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             if isinstance(failure, SonderInferencePreempted):
                 preempt_retries += 1
 
-    def _call_timeout(self, settings: SonderInferenceConfig, context: OperationContext) -> float:
+    def _call_timeout(
+        self, settings: SonderInferenceConfig, context: OperationContext, *, streaming: bool = False,
+    ) -> float:
         remaining = self._check_liveness(context)
-        timeout = settings.timeout_seconds
+        timeout = (settings.stream_total_seconds if streaming else 0.0) or settings.timeout_seconds
         return timeout if remaining is None else min(timeout, remaining)
 
     # -- private-worker placement -------------------------------------------
@@ -6603,6 +6623,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             base_url=spec.url, model=settings.model, tier_models=dict(settings.tier_models),
             embed_model=settings.embed_model, rerank_model=settings.rerank_model,
             api_key=token, allow_remote=True, timeout_seconds=settings.timeout_seconds,
+            stream_total_seconds=settings.stream_total_seconds,
             stream_idle_seconds=settings.stream_idle_seconds,
             stream_first_content_seconds=settings.stream_first_content_seconds,
             health_ttl_seconds=settings.health_ttl_seconds, base_url_source="private_worker",
@@ -6617,7 +6638,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         key = (worker.base_url, worker.api_key, worker.ca_bundle, worker.max_inflight, worker.model,
                worker.embed_model, worker.rerank_model,
                tuple(sorted(worker.tier_models.items())), worker.timeout_seconds,
-               worker.stream_idle_seconds, worker.stream_first_content_seconds,
+               worker.stream_total_seconds, worker.stream_idle_seconds, worker.stream_first_content_seconds,
                worker.health_ttl_seconds, worker.health_timeout_seconds, worker.health_stale_seconds)
         with self._lock:
             cached = self._workers.get(spec.url)
@@ -7548,8 +7569,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 merged["reasoning_effort"] = reasoning_effort
                 payload["chat_template_kwargs"] = merged
         started = time.monotonic()
+        # One deadline across all attempts, including empty-at-length recovery.
+        deadline = self._monotonic() + self._call_timeout(settings, context, streaming=live is not None)
         with _force_no_capture_scope(no_retain):
-            data = self._post_with_transient_retry(payload, cfg, settings, context, live)
+            data = self._post_with_transient_retry(payload, cfg, settings, context, live, deadline=deadline)
         self._check_liveness(context, phase="during model call")
 
         def served_model(result: dict) -> str:
@@ -7592,9 +7615,9 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 and (live is None or not live.generated and not live.cancelled)):
             # The model used its entire cap on private reasoning. No answer
             # reached the caller, so one non-thinking retry can recover it.
-            # Keep this within the original transport and operation deadlines.
-            remaining = min(self._call_timeout(settings, context),
-                            timeout - (time.monotonic() - started))
+            # A non-streaming repair gets at most one ordinary call window
+            # within the remaining generation and operation deadlines.
+            remaining = min(self._call_timeout(settings, context), deadline - self._monotonic())
             if remaining > 0:
                 retry = dict(payload)
                 retry["stream"] = False
@@ -7602,15 +7625,20 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 template = dict(retry.get("chat_template_kwargs") or {})
                 template["enable_thinking"] = False
                 retry["chat_template_kwargs"] = template
-                # Same trust anchor and stall limits as the first attempt: a
-                # private worker's pinned CA must govern every request to it.
-                with trust_scope(settings.ca_bundle), stall_limits(
-                    settings.stream_idle_seconds, settings.stream_first_content_seconds,
-                    idle_setting=ENV_STREAM_IDLE, first_content_setting=ENV_STREAM_FIRST_CONTENT,
-                ):
-                    data = self._post("/v1/chat/completions", retry, cfg, remaining,
-                                      context=context)
-                self._check_liveness(context, phase="during model call")
+                # The pinned CA and capture policy must govern the repair too.
+                try:
+                    with trust_scope(settings.ca_bundle), _force_no_capture_scope(no_retain):
+                        data = self._post("/v1/chat/completions", retry, cfg, remaining,
+                                          context=context)
+                    self._check_liveness(context, phase="during model call")
+                except DeadlineExceeded as exc:
+                    failure = DeadlineExceeded(
+                        "sonder-inference non-streaming retry after empty_content_at_length "
+                        "timed out (retry budget %.1fs, elapsed %.1fs)"
+                        % (remaining, time.monotonic() - started)
+                    )
+                    failure.timeout_kind = "empty_length_retry"
+                    raise failure from exc
                 served = served_model(data)
                 # The answer now comes from the retry; never label it with the
                 # first reply's request id or counts flag.

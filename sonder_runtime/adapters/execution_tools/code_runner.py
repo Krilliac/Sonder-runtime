@@ -41,7 +41,7 @@ _REAL_POPEN = subprocess.Popen
 
 SUPPORTED_LANGUAGES = {
     "python": {
-        "aliases": {"python", "py"},
+        "aliases": {"python", "py", "python3"},
         "suffix": ".py",
         "cmd": lambda path: [sys.executable, path],
         "missing": "python executable not available",

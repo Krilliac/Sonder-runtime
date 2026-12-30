@@ -2693,8 +2693,8 @@ def _control_run(arg, history=None):
     block = _latest_runnable_block(history)
     if not block:
         return (
-            "/run needs a previous assistant message with a fenced runnable code "
-            "block. Use it from the REPL/app after a code answer."
+            "/run needs a previous assistant message with runnable code. "
+            "Use it from the REPL/app after a code answer."
         )
     result = code_runner.run_code(
         block["code"],

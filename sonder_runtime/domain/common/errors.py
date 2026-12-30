@@ -64,6 +64,7 @@ class ModelOutputEmpty(SonderError):
 class DeadlineExceeded(SonderError):
     code = "DEADLINE_EXCEEDED"
     retryable = True
+    timeout_kind: str | None = None
 
 
 class Cancelled(SonderError):
