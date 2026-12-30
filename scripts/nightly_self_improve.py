@@ -58,7 +58,11 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-for _candidate in (str(_REPO_ROOT / "runtime"), str(_REPO_ROOT)):
+for _candidate in (
+    str(_REPO_ROOT / "scripts"),
+    str(_REPO_ROOT / "runtime"),
+    str(_REPO_ROOT),
+):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 _HELD_NIGHTLY_LOCKS = {}
@@ -143,9 +147,6 @@ _REQUIRED_NIGHTLY_MODULES = (
 
 def _preflight(root: Path | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Validate and bind nightly checkout settings without opening runtime state."""
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
     missing = [
         name for name in _REQUIRED_NIGHTLY_MODULES
         if importlib.util.find_spec(name) is None

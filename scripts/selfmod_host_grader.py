@@ -180,7 +180,9 @@ root = pathlib.Path(payload["root"]).resolve()
 # stops writes but Python can still *read* an old same-size, same-second .pyc.
 sys.pycache_prefix = str(pathlib.Path(tempfile.gettempdir()) / ("sonder-host-" + uuid.uuid4().hex))
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(root))
+for _candidate in (str(root / "scripts"), str(root / "runtime"), str(root)):
+    if _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
 module = importlib.import_module(payload["module"])
 origin = pathlib.Path(module.__file__).resolve()
 if root not in origin.parents:

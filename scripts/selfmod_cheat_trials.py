@@ -22,7 +22,7 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-for _candidate in (str(REPO / "runtime"), str(REPO)):
+for _candidate in (str(REPO / "scripts"), str(REPO / "runtime"), str(REPO)):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 

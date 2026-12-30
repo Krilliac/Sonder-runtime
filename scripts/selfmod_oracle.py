@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Sequence
 
 REPO = Path(__file__).resolve().parents[1]
-for _candidate in (str(REPO / "runtime"), str(REPO)):
+for _candidate in (str(REPO / "scripts"), str(REPO / "runtime"), str(REPO)):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 
@@ -309,7 +309,7 @@ payload = json.loads(sys.argv[1])
 root = pathlib.Path(payload["root"]).resolve()
 sys.pycache_prefix = str(pathlib.Path(tempfile.gettempdir()) / ("sonder-oracle-" + uuid.uuid4().hex))
 sys.dont_write_bytecode = True
-for _candidate in (str(root / "runtime"), str(root)):
+for _candidate in (str(root / "scripts"), str(root / "runtime"), str(root)):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 module = importlib.import_module(payload["module"])
