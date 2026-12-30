@@ -17,6 +17,7 @@ Nothing in this module ever overwrites the active release in place
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -35,7 +36,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+from sonder_runtime.adapters.confined_read import ConfinedReadRefused, PinnedDirectory
 from sonder_runtime.adapters.filesystem.links import is_link_or_junction
+from sonder_runtime.adapters.security_eval import repo_reader as _repo_reader
 from sonder_runtime.application.security.bounded_archives import (
     TarMetadataLimitError,
     open_bounded,
@@ -223,10 +226,16 @@ class BundleManifest:
         """
         problems: list[str] = []
         base = Path(root)
+        if os.path.lexists(base) and is_link_or_junction(base):
+            problems.append("staging root is a link")
+            return problems
         listed: set[str] = set()
         for entry in self.raw["files"]:
             listed.add(PurePath(entry["path"]).as_posix())
             member = base / entry["path"]
+            if os.path.lexists(member) and is_link_or_junction(member):
+                problems.append(f"not a regular file {entry['path']}")
+                continue
             try:
                 info = member.lstat()
             except OSError:
@@ -1840,6 +1849,13 @@ def _collision_key(value: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
 
 
+def _ensure_no_link_ancestors(directory: Path) -> None:
+    """Reject any existing symlink or junction along ``directory`` and its ancestors."""
+    for candidate in (directory, *directory.parents):
+        if os.path.lexists(candidate) and is_link_or_junction(candidate):
+            raise ExtractionError("staging parent passes through a link")
+
+
 def safe_extract(
     archive_path: str | os.PathLike,
     destination: str | os.PathLike,
@@ -1858,7 +1874,12 @@ def safe_extract(
     if isinstance(max_seconds, bool) or not isinstance(max_seconds, (int, float)) or not max_seconds > 0:
         raise ValueError("max_seconds must be a positive number")
     deadline = time.monotonic() + float(max_seconds)
-    dest = Path(destination).resolve()
+    dest = Path(os.path.abspath(str(destination)))
+    if not dest.name or dest.name in (".", ".."):
+        raise ExtractionError("staging destination must name a leaf directory")
+    if os.path.lexists(dest):
+        raise ExtractionError("staging destination already exists")
+    _ensure_no_link_ancestors(dest.parent)
     try:
         tar = open_bounded(archive_path)
     except TarMetadataLimitError as exc:
@@ -1868,8 +1889,30 @@ def safe_extract(
     try:
         with tar:
             plan = _plan_members(tar, max_expanded_bytes, max_members, deadline)
-            dest.mkdir(parents=True, exist_ok=True)
-            written = _extract_members(tar, dest, plan, deadline)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_no_link_ancestors(dest.parent)
+            if not dest.parent.is_dir():
+                raise ExtractionError("staging parent is not a directory")
+            parent_real = Path(os.path.realpath(str(dest.parent)))
+            _ensure_no_link_ancestors(parent_real)
+            try:
+                with PinnedDirectory(parent_real, parent_real) as parent_pin:
+                    if os.name == "nt":
+                        dest_path = os.path.join(parent_pin._path, dest.name)
+                        try:
+                            os.mkdir(dest_path)
+                        except FileExistsError as exc:
+                            raise ExtractionError("staging destination already exists") from exc
+                    else:
+                        try:
+                            os.mkdir(dest.name, dir_fd=parent_pin._fd)
+                        except FileExistsError as exc:
+                            raise ExtractionError("staging destination already exists") from exc
+                        dest_path = os.path.join(parent_pin._path, dest.name)
+                    with PinnedDirectory(parent_pin._path, dest_path) as dest_pin:
+                        written = _extract_members(tar, dest_pin, plan, deadline)
+            except ConfinedReadRefused as exc:
+                raise ExtractionError(f"staging directory confinement failed: {exc}") from None
     except ExtractionError:
         raise
     except TarMetadataLimitError as exc:
@@ -2001,33 +2044,138 @@ def _plan_members(
     return plan
 
 
-def _extract_members(tar, dest: Path, plan: list, deadline: float) -> int:
+def _extract_members(tar, dest_pin: PinnedDirectory, plan: list, deadline: float) -> int:
+    """Extract validated members anchored to ``dest_pin`` without following links."""
     written = 0
-    for member, parts in plan:
-        _require_before(deadline)
-        name = member.name
-        path = Path(*parts)
-        if member.isdir():
-            (dest / path).mkdir(parents=True, exist_ok=True)
-            continue
-        written += member.size
-        target = dest / path
-        if not target.resolve().is_relative_to(dest):
-            raise ExtractionError(f"archive path escapes staging: {name!r}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        source = tar.extractfile(member)
-        if source is None:
-            raise ExtractionError(f"unreadable member: {name!r}")
-        with source, open(target, "wb") as sink:
-            remaining = member.size
-            while remaining > 0:
-                chunk = source.read(min(1 << 20, remaining))
-                if not chunk:
-                    raise ExtractionError(f"truncated member: {name!r}")
-                sink.write(chunk)
-                remaining -= len(chunk)
-        mode = 0o755 if member.mode & 0o100 else 0o644
-        os.chmod(target, mode)
+    max_cached_dirs = 64
+    with contextlib.ExitStack() as stack:
+        if os.name == "nt":
+            win_pins: dict[tuple[str, ...], PinnedDirectory] = {(): dest_pin}
+
+            def _ensure_win_dir(parts: tuple[str, ...]) -> PinnedDirectory:
+                if parts in win_pins:
+                    return win_pins[parts]
+                parent_pin = _ensure_win_dir(parts[:-1])
+                sub_path = os.path.join(parent_pin._path, parts[-1])
+                if os.path.lexists(sub_path):
+                    if is_link_or_junction(sub_path) or not os.path.isdir(sub_path):
+                        raise ExtractionError(f"archive directory path is not a directory: {'/'.join(parts)!r}")
+                else:
+                    try:
+                        os.mkdir(sub_path)
+                    except FileExistsError:
+                        if is_link_or_junction(sub_path) or not os.path.isdir(sub_path):
+                            raise ExtractionError(
+                                f"archive directory path is not a directory: {'/'.join(parts)!r}"
+                            ) from None
+                pin = stack.enter_context(PinnedDirectory(dest_pin._path, sub_path))
+                if len(win_pins) >= max_cached_dirs:
+                    for key in list(win_pins):
+                        if key != () and key != parts[:-1]:
+                            win_pins.pop(key).close()
+                            break
+                win_pins[parts] = pin
+                return pin
+
+            for member, parts in plan:
+                _require_before(deadline)
+                name = member.name
+                if member.isdir():
+                    _ensure_win_dir(parts)
+                    continue
+                written += member.size
+                parent_pin = _ensure_win_dir(parts[:-1])
+                target_path = os.path.join(parent_pin._path, parts[-1])
+                source = tar.extractfile(member)
+                if source is None:
+                    raise ExtractionError(f"unreadable member: {name!r}")
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(target_path, open_flags, 0o644)
+                try:
+                    actual = _repo_reader._opened_handle_path(fd)
+                    if actual is None or _repo_reader._norm(actual) != _repo_reader._norm(target_path):
+                        raise ExtractionError(f"archive path escapes staging: {name!r}")
+                    with source, os.fdopen(fd, "wb", closefd=False) as sink:
+                        remaining = member.size
+                        while remaining > 0:
+                            chunk = source.read(min(1 << 20, remaining))
+                            if not chunk:
+                                raise ExtractionError(f"truncated member: {name!r}")
+                            sink.write(chunk)
+                            remaining -= len(chunk)
+                finally:
+                    os.close(fd)
+        else:
+            posix_fds: dict[tuple[str, ...], int] = {(): dest_pin._fd}
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+
+            def _ensure_posix_dir(parts: tuple[str, ...]) -> int:
+                if parts in posix_fds:
+                    return posix_fds[parts]
+                parent_fd = _ensure_posix_dir(parts[:-1])
+                part = parts[-1]
+                try:
+                    os.mkdir(part, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+                fd = os.open(part, dir_flags, dir_fd=parent_fd)
+                if len(posix_fds) >= max_cached_dirs:
+                    for key in list(posix_fds):
+                        if key != () and key != parts[:-1]:
+                            old_fd = posix_fds.pop(key)
+                            os.close(old_fd)
+                            break
+                posix_fds[parts] = fd
+                return fd
+
+            def _close_posix_fds() -> None:
+                for key, fd in list(posix_fds.items()):
+                    if key != ():
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                posix_fds.clear()
+
+            stack.callback(_close_posix_fds)
+
+            file_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            for member, parts in plan:
+                _require_before(deadline)
+                name = member.name
+                if member.isdir():
+                    _ensure_posix_dir(parts)
+                    continue
+                written += member.size
+                parent_fd = _ensure_posix_dir(parts[:-1])
+                source = tar.extractfile(member)
+                if source is None:
+                    raise ExtractionError(f"unreadable member: {name!r}")
+                fd = os.open(parts[-1], file_flags, 0o644, dir_fd=parent_fd)
+                try:
+                    with source, os.fdopen(fd, "wb", closefd=False) as sink:
+                        remaining = member.size
+                        while remaining > 0:
+                            chunk = source.read(min(1 << 20, remaining))
+                            if not chunk:
+                                raise ExtractionError(f"truncated member: {name!r}")
+                            sink.write(chunk)
+                            remaining -= len(chunk)
+                    mode = 0o755 if member.mode & 0o100 else 0o644
+                    os.fchmod(fd, mode)
+                finally:
+                    os.close(fd)
     return written
 
 

@@ -27,6 +27,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from sonder_runtime.adapters.confined_read import read_confined_bytes
+from sonder_runtime.adapters.filesystem.links import is_link_or_junction
 from sonder_runtime.adapters.inference import ollama_endpoint
 from sonder_runtime.adapters.meshgen import blender_runner as _blender_runner
 from sonder_runtime.application.model3d_generation import (
@@ -224,31 +226,37 @@ def generated_models_dir() -> Path:
 
 def resolve_generated_model_path(filename: str) -> Path | None:
     """Safely resolve a flat generated-model basename under ``generated_models_dir()``."""
-    safe_name = os.path.basename(str(filename or "").strip())
+    safe_name = str(filename or "").strip()
     if not is_safe_model_filename(safe_name):
         return None
-    root = os.path.realpath(str(generated_models_dir()))
-    fullpath = os.path.normpath(os.path.join(root, safe_name))
-    if not fullpath.startswith(root + os.sep):
+    gen_dir = generated_models_dir()
+    if not os.path.lexists(gen_dir) or is_link_or_junction(gen_dir):
         return None
-    if os.path.dirname(fullpath) != root or not os.path.isfile(fullpath):
+    try:
+        root = gen_dir.resolve(strict=True)
+        candidate = root / safe_name
+        if is_link_or_junction(candidate) or not candidate.is_file():
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
-    return Path(fullpath)
+    return candidate
 
 
 def read_generated_model_bytes(filename: str) -> tuple[str, bytes] | None:
     """Safely read a generated model file under ``generated_models_dir()``."""
-    safe_name = os.path.basename(str(filename or "").strip())
-    if not is_safe_model_filename(safe_name):
+    candidate = resolve_generated_model_path(filename)
+    if candidate is None:
         return None
-    root = os.path.realpath(str(generated_models_dir()))
-    fullpath = os.path.normpath(os.path.join(root, safe_name))
-    if not fullpath.startswith(root + os.sep):
+    try:
+        raw = read_confined_bytes(
+            candidate.parent,
+            candidate,
+            max_bytes=DEFAULT_GENERATED_MODELS_MAX_BYTES,
+            is_protected=lambda _path: False,
+        )
+    except (OSError, RuntimeError, ValueError):
         return None
-    if os.path.dirname(fullpath) != root or not os.path.isfile(fullpath):
-        return None
-    with open(fullpath, "rb") as handle:
-        return safe_name, handle.read()
+    return candidate.name, raw
 
 
 def _validate_api_url(raw: str, *, label: str = "SONDER_3D_API_URL") -> str:

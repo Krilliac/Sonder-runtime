@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,7 @@ import tempfile
 from pathlib import Path
 
 from ..filesystem.durable_locks import exclusive_file_lock
+from ..filesystem.links import is_link_or_junction
 from ..persistence import migrations as sonder_migrations
 import sonder_runtime.adapters.updates.service as sonder_updates
 from ...platform import paths as sonder_paths
@@ -549,6 +551,8 @@ class UpdateManager:
         self, update_id: str, *, confirm: str,
         allow_unverified: bool = False, skip_backup: bool = False,
     ) -> dict:
+        if os.path.lexists(self.releases_dir) and is_link_or_junction(self.releases_dir):
+            raise UpdateError("releases directory is a link")
         self.releases_dir.mkdir(parents=True, exist_ok=True)
         with exclusive_file_lock(self._activation_lock_path(), purpose="update activation"):
             self._reconcile_activation_locked()
@@ -595,6 +599,8 @@ class UpdateManager:
         pre_migration_state: dict[str, dict] | None = None
         activation_begun = False
         try:
+            if os.path.lexists(self.releases_dir) and is_link_or_junction(self.releases_dir):
+                raise UpdateError("releases directory is a link")
             # downloading/verified/staged: offline bundles are already local;
             # the "download" is one copy into a private snapshot that trust,
             # hash and extraction all read (the operator path is not re-read).
@@ -620,8 +626,7 @@ class UpdateManager:
 
             # Stage: extract into a fresh directory, never in place (R-M8).
             final_dir = self._release_dir_for(manifest, plan)
-            staging = self.releases_dir / f".staging-{plan['update_id']}"
-            shutil.rmtree(staging, ignore_errors=True)
+            staging = self.releases_dir / f".staging-{plan['update_id']}-{secrets.token_hex(12)}"
             budget = max(
                 int(manifest["resources"].get("installed_bytes", 0)) * 2,
                 64 * 1024 * 1024,
