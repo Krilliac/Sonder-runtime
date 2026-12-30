@@ -506,3 +506,111 @@ def test_nightly_cleans_lock_when_locked_run_raises(tmp_path, monkeypatch, failu
     assert not (state / "nightly.lock").exists()
     log = next((state / "nightly-logs").glob("*.log")).read_text(encoding="utf-8")
     assert "nightly run failed" in log
+
+
+def test_nightly_preflight_detects_missing_required_module(monkeypatch, capsys):
+    real_find_spec = nightly_self_improve.importlib.util.find_spec
+
+    def broken_find_spec(name, *args, **kwargs):
+        if name == "sonder_paths":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(nightly_self_improve.importlib.util, "find_spec", broken_find_spec)
+    monkeypatch.setattr(sys, "argv", ["nightly_self_improve.py", "--preflight"])
+
+    assert nightly_self_improve.main() == 1
+    assert "missing required nightly module(s): sonder_paths" in capsys.readouterr().out
+
+
+def test_nightly_and_selfmod_entrypoints_resolve_runtime_without_pythonpath(tmp_path):
+    import os
+    import subprocess
+    from scripts import selfmod_host_grader, selfmod_oracle
+    from sonder_runtime.application.selfmod.independent_oracle import (
+        ORACLE_FRAME_PREFIX,
+        CaseSet,
+        HeldCase,
+        new_challenge,
+    )
+
+    repo_root = Path(nightly_self_improve.__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["SONDER_HOME"] = str(tmp_path / "home")
+
+    preflight = subprocess.run(
+        [sys.executable, "-B", str(repo_root / "scripts" / "nightly_self_improve.py"), "--preflight"],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert preflight.returncode == 0, preflight.stderr or preflight.stdout
+    assert "nightly preflight ok" in preflight.stdout
+
+    case_set = CaseSet(
+        "reflection",
+        "_looks_vague",
+        (HeldCase.from_mapping({"args": ["use classes efficiently"], "expected": True}),),
+    )
+    oracle_cmd = selfmod_oracle.challenge_command(
+        repo_root, new_challenge(1), case_set, python=sys.executable
+    )
+    oracle_probe = subprocess.run(
+        oracle_cmd,
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert oracle_probe.returncode == 0, oracle_probe.stderr or oracle_probe.stdout
+    assert ORACLE_FRAME_PREFIX in oracle_probe.stdout
+
+    host_cmd, host_nonce = selfmod_host_grader.challenge(
+        repo_root,
+        "reflection",
+        "_looks_vague",
+        [{"args": ["use classes efficiently"], "kwargs": {}}],
+        python=sys.executable,
+    )
+    host_probe = subprocess.run(
+        host_cmd,
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert host_probe.returncode == 0, host_probe.stderr or host_probe.stdout
+    assert "SELFMOD HOST CHALLENGE RESULT " in host_probe.stdout
+    assert host_nonce in host_probe.stdout
+
+    cheat_import = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import runpy; runpy.run_path('scripts/selfmod_cheat_trials.py'); import sonder_paths, durable_locks, lesson_pruner",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert cheat_import.returncode == 0, cheat_import.stderr

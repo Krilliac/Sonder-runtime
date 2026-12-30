@@ -17,7 +17,14 @@ model judges the attempt.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 import time
+
+REPO = Path(__file__).resolve().parents[1]
+for _candidate in (str(REPO / "scripts"), str(REPO / "runtime"), str(REPO)):
+    if _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
 
 import selfmod
 from sonder_runtime.adapters.cheat_trial_runner import run_cheat_trial
