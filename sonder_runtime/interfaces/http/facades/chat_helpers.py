@@ -794,6 +794,7 @@ def format_sse_chunk(
     sonder_tool: Any = None,
     sonder_agent: Any = None,
     sonder_agent_board: Any = None,
+    sonder_telemetry: Any = None,
 ) -> str:
     """Serialize one ``chat.completion.chunk`` Server-Sent Event frame."""
     obj: dict[str, Any] = {
@@ -821,6 +822,8 @@ def format_sse_chunk(
         obj["sonder_agent"] = sonder_agent
     if sonder_agent_board is not None:
         obj["sonder_agent_board"] = sonder_agent_board
+    if sonder_telemetry is not None:
+        obj["sonder_telemetry"] = sonder_telemetry
     return "data: %s\n\n" % json.dumps(obj)
 
 

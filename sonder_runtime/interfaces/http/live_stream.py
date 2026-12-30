@@ -306,10 +306,23 @@ def arm(handler, chunk, *, hold_code: bool, expose_reasoning: bool = False) -> s
     def write_tool_call(delta: dict) -> bool:
         return _send_delta({"tool_calls": [delta]})
 
+    def write_telemetry(sample: dict) -> bool:
+        # The HTTP writer is unbuffered. Do not queue an optional progress
+        # update behind a stalled keepalive or wait for a separate flush.
+        # The next snapshot and receipt are self-contained.
+        if not early.lock.acquire(blocking=False):
+            return not early.client_gone
+        try:
+            frame = chunk(iid, model, {}, sonder_telemetry=sample).encode("utf-8")
+            return _write_bytes(handler, frame, early=early)
+        finally:
+            early.lock.release()
+
     live = stream_sink.LiveTurnStream(
         write,
         write_reasoning=write_reasoning if expose_reasoning else None,
         write_tool_call=write_tool_call,
+        write_telemetry=write_telemetry if getattr(handler, "_include_stream_usage", False) else None,
         client_gone=lambda: early.client_gone,
         hold_marker=CODE_FENCE if hold_code else None,
         hold_prefix=WORK_ACK_OPENING,
@@ -398,7 +411,9 @@ def response_id(handler, iid):
     """
     early = getattr(handler, "_early_stream", None)
     live = getattr(handler, "_live_stream", None)
-    if early is not None and live is not None and (live.forwarded or getattr(live, "any_forwarded", False)):
+    if early is not None and live is not None and (
+        live.forwarded or getattr(live, "any_forwarded", False) or getattr(live, "telemetry_seq", 0)
+    ):
         return getattr(early, "completion_id", None) or iid
     return iid
 
@@ -453,6 +468,16 @@ def write_stream_body(handler, chunk, iid, model, content, elapsed_ms, receipt,
             return False
         any_live = live is not None and (live.forwarded or getattr(live, "any_forwarded", False))
         receipt_out = dict(receipt) if isinstance(receipt, Mapping) else {}
+        # Even prefill-only frames bind the completion ID. They do not consume
+        # the first assistant role or count as visible output.
+        if getattr(live, "telemetry_seq", 0):
+            iid = response_id(handler, iid)
+            model = getattr(handler, "_stream_model", None) or "sonder"
+            calls = activity.get("model_calls", 0) if isinstance(activity, Mapping) else 0
+            if _valid_token_count(calls) in (0, 1):
+                sample = live.telemetry_for(content)
+                if sample:
+                    receipt_out["telemetry"] = sample
         if live is None or not live.forwarded:
             if any_live:
                 iid = response_id(handler, iid)
@@ -475,6 +500,7 @@ def write_stream_body(handler, chunk, iid, model, content, elapsed_ms, receipt,
             iid = response_id(handler, iid)
             rest, revised = live.reconcile(content)
             if revised:
+                receipt_out.pop("telemetry", None)
                 _logger.warning("streamed answer was revised after generation; sent the final version")
             if rest:
                 if not _write_content_deltas(
@@ -491,6 +517,11 @@ def write_stream_body(handler, chunk, iid, model, content, elapsed_ms, receipt,
             }
 
         usage_live = live if live is not None else getattr(handler, "_live_stream", None)
+        if getattr(usage_live, "usage_estimated", False) is True:
+            receipt_out["usage_estimated"] = True
+            receipt_out.pop("telemetry", None)
+        elif getattr(usage_live, "output_usage_incomplete", False) is True:
+            receipt_out["output_usage_incomplete"] = True
         resolved_usage, receipt_usage = _resolve_usage_for_stream(usage, usage_live)
         if receipt_usage is not None and not _has_positive_usage(receipt_out.get("usage")):
             receipt_out["usage"] = dict(receipt_usage)

@@ -419,6 +419,8 @@ def handle_chat_completions(
             )
             return
         include_stream_usage = include_usage
+    # Keep legacy clients' delta sequence unchanged unless they requested usage.
+    handler._include_stream_usage = include_stream_usage
 
     if natural_model and natural_model["kind"] in ("fanout", "ensemble"):
         if not serve_mod._developer_authorized(context):

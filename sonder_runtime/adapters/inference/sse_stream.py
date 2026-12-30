@@ -67,6 +67,7 @@ import http.client
 
 from ...domain.common.errors import Cancelled, DependencyUnavailable
 from ...platform.runtime_threads import Thread
+from .telemetry import stream_measurements
 
 # One SSE line (one chunk object) is small; anything larger is not a chunk.
 MAX_LINE_BYTES = 1_048_576
@@ -81,6 +82,7 @@ _USAGE_COUNT_KEYS = frozenset({
     "prompt_tokens", "completion_tokens", "total_tokens",
     "input_tokens", "output_tokens",
 })
+_DECODE_FIELDS = frozenset({"output_tokens", "eval_ms", "output_tokens_per_second"})
 
 
 class StreamTimeout(TimeoutError):
@@ -248,7 +250,7 @@ def _merge_dict_extra(existing: object, incoming: object) -> object:
 
 
 def _merge_usage_extra(existing: object, incoming: object) -> object:
-    """Merge chunk ``usage`` fields without letting null or placeholder zeros clobber counts."""
+    """Merge cumulative usage without letting missing or stale counters roll it back."""
     if incoming is None:
         return existing
     if not isinstance(incoming, dict):
@@ -266,7 +268,7 @@ def _merge_usage_extra(existing: object, incoming: object) -> object:
                 if prev_count is None:
                     merged[key] = value
                 continue
-            if prev_count is not None and prev_count > 0 and new_count == 0:
+            if prev_count is not None and new_count < prev_count:
                 continue
             merged[key] = new_count
             continue
@@ -390,9 +392,25 @@ def _accumulate_usage(
     return merged
 
 
-def _report_live_usage(live, document: object) -> None:
+def _usage_estimated(document: Mapping[str, object]) -> bool:
+    usage = document.get("usage")
+    nested = usage.get("sonder") if isinstance(usage, Mapping) else None
+    return any(
+        isinstance(scope, Mapping) and (
+            scope.get("token_counts_from_backend") is False or scope.get("synthetic") is True
+        )
+        for scope in (document, document.get("sonder"), usage, nested)
+    )
+
+
+def _report_live_usage(live, document: object, *, estimated: bool = False) -> None:
     if live is None or not isinstance(document, Mapping):
         return
+    # The legacy usage packet retains its OpenAI shape. Its provenance is
+    # sticky for the turn because accounting may combine several exchanges.
+    sink = getattr(live, "_live", live)
+    if (estimated or _usage_estimated(document)) and hasattr(sink, "usage_estimated"):
+        sink.usage_estimated = True
     normalized = _extract_normalized_usage(document)
     if normalized is None:
         return
@@ -552,10 +570,135 @@ class _Aggregate:
         self.finish_reason: object = None
         self.extras: dict[str, object] = {}
         self.done = False
+        # The OpenAI-compatible tool validator wraps the actual turn sink.
+        sink = getattr(live, "_live", live)
+        begin = getattr(sink, "begin_telemetry", None)
+        self._sink = sink if callable(begin) and begin() else None
+        self.usage_estimated = False
+        self._decode_count = 0
+        self._output_incomplete = False
+        self._prefill: dict = {}
+        self._decoding = False
+        self._timings: dict = {}
+        self._sample: dict[str, int | float] = {}
+
+    def complete_json(self, document: object) -> None:
+        """A peer may answer a stream request with one unstreamed completion."""
+        if self._sink is None or not isinstance(document, dict):
+            return
+        choices = document.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            return
+        message = choices[0].get("message")
+        if not isinstance(message, dict) or message.get("tool_calls"):
+            return
+        answer = message.get("content")
+        if isinstance(answer, str) and answer.strip():
+            self.ident, self.model = document.get("id"), document.get("model")
+            self._measurements(document)
+            if self._sink is not None:
+                self._sink.finish_telemetry(self._sample, json_answer=answer)
+
+    def _measurements(self, chunk: dict, *, generated: bool = False) -> None:
+        """Merge usage-only frames as well as metadata attached to deltas."""
+        if chunk.get("id") not in (None, self.ident) or chunk.get("model") not in (None, self.model):
+            return
+        if _usage_estimated(chunk):
+            self.usage_estimated = True
+            self._sink = None
+        first_output = generated and not self._decoding
+        if generated:
+            self._decoding = True
+            # Additional text invalidates the previous snapshot as a final
+            # measurement. A count on this same frame can confirm it below.
+            if not _DECODE_FIELDS.isdisjoint(self._sample):
+                self._output_incomplete = True
+        if not (first_output and self._prefill) and not any(
+            key in chunk for key in ("usage", "timings", "sonder", "prompt_progress")
+        ):
+            return
+        if "sonder" in chunk:
+            metadata = _merge_dict_extra(self.extras.get("sonder"), chunk["sonder"])
+            if metadata is not None:
+                self.extras["sonder"] = metadata
+
+        # A delayed decode sample must not replace a later count *or* the
+        # duration for that count. Counts are cumulative within one exchange.
+        incoming = _effective_timings(chunk)
+        raw_usage = chunk.get("usage")
+        usage_fields = raw_usage if isinstance(raw_usage, dict) else {}
+        counts = [
+            n for n in (
+                _valid_token_count(incoming.get("predicted_n")),
+                _valid_token_count(usage_fields.get("completion_tokens")),
+                _valid_token_count(usage_fields.get("output_tokens")),
+            ) if n is not None
+        ]
+        if counts and min(counts) < self._decode_count:
+            # Keep useful late prompt/cache measurements, but reject the
+            # entire stale decode pair, including nested usage.sonder.timings.
+            incoming = {k: v for k, v in incoming.items() if not k.startswith("predicted_")}
+            prompt_fields = {k: usage_fields[k] for k in (
+                "prompt_tokens", "input_tokens", "prompt_tokens_details",
+            ) if k in usage_fields}
+            chunk = {**chunk, "usage": prompt_fields or None, "timings": incoming or None}
+        elif counts:
+            self._decode_count = max(counts)
+            if self._output_incomplete:
+                # A repeated count confirms usage, not a previously sampled
+                # clock. Keep only durations supplied for the new text.
+                self._timings.pop("predicted_ms", None)
+                self._timings.pop("predicted_per_second", None)
+                self._output_incomplete = False
+        if "usage" in chunk:
+            merged = _merge_usage_extra(self.extras.get("usage"), chunk["usage"])
+            if isinstance(merged, dict) and "completion_tokens" in merged and "output_tokens" in merged:
+                # A peer can change aliases between cumulative snapshots.
+                alias = _valid_token_count(merged["output_tokens"])
+                if alias is not None and alias > (_valid_token_count(merged["completion_tokens"]) or 0):
+                    merged["completion_tokens"] = alias
+            if merged is not None:
+                self.extras["usage"] = merged
+        if "timings" in chunk:
+            timing = _merge_dict_extra(self.extras.get("timings"), chunk["timings"])
+            if timing is not None:
+                self.extras["timings"] = timing
+        if self._sink is None:
+            return
+        raw = self.extras.get("usage")
+        usage = raw if isinstance(raw, dict) else {}
+        # Keep a projection separate from the original provider document.
+        # A partial update may increase a cumulative count without supplying
+        # a matching duration or rate. Neither old value remains applicable.
+        output = self._decode_count
+        if output > self._sample.get("output_tokens", output):
+            self._timings.pop("predicted_n", None)
+            self._timings.pop("predicted_ms", None)
+            self._timings.pop("predicted_per_second", None)
+        if "predicted_ms" in incoming and "predicted_per_second" not in incoming:
+            self._timings.pop("predicted_per_second", None)
+        self._timings.update(incoming)
+        progress = chunk.get("prompt_progress")
+        if isinstance(progress, dict) and not self._decoding:
+            processed = _valid_token_count(progress.get("processed"))
+            if processed is not None and processed >= self._prefill.get("processed", 0):
+                self._prefill = {key: progress.get(key) for key in ("processed", "total", "cache", "time_ms")}
+        self._decoding = self._decoding or output > 0
+        sample = stream_measurements(usage, self._timings, self._prefill, decoding=self._decoding)
+        if not sample or sample == self._sample:
+            return
+        if not self._sink.emit_telemetry(sample):
+            raise Cancelled("the streaming client disconnected; generation cancelled")
+        self._sample = sample
 
     def event(self, data: str, error_fields) -> None:
         if data == DONE:
             self.done = True
+            if self._sink is not None and not self._tool_calls:
+                sample = self._sample
+                if self._output_incomplete:
+                    sample = {k: v for k, v in sample.items() if k not in _DECODE_FIELDS}
+                self._sink.finish_telemetry(sample, output_incomplete=self._output_incomplete)
             return
         try:
             chunk = json.loads(data)
@@ -574,17 +717,9 @@ class _Aggregate:
         for key, attr in (("model", "model"), ("id", "ident")):
             if chunk.get(key) is not None and getattr(self, attr) is None:
                 setattr(self, attr, chunk[key])
-        if "usage" in chunk:
-            merged_usage = _merge_usage_extra(self.extras.get("usage"), chunk["usage"])
-            if merged_usage is not None:
-                self.extras["usage"] = merged_usage
-        for key in ("timings", "sonder"):
-            if key in chunk:
-                merged_extra = _merge_dict_extra(self.extras.get(key), chunk[key])
-                if merged_extra is not None:
-                    self.extras[key] = merged_extra
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
+            self._measurements(chunk)
             return
         choice = choices[0]
         if not isinstance(choice, dict):
@@ -609,6 +744,9 @@ class _Aggregate:
             raw_tool_calls = delta.get("tool_calls")
             if isinstance(raw_tool_calls, list) and raw_tool_calls:
                 tool_call_deltas = raw_tool_calls
+        self._measurements(chunk, generated=bool(
+            (isinstance(piece, str) and piece) or reasoning_piece or tool_call_deltas
+        ))
         if self._progress is not None and isinstance(delta, dict):
             counted = 0
             for key in ("content", "reasoning_content", "reasoning"):
@@ -751,7 +889,7 @@ def consume_event_stream(
     if not aggregate.done:
         raise DependencyUnavailable("%s stream ended before [DONE]" % label)
     document = aggregate.document()
-    _report_live_usage(live, document)
+    _report_live_usage(live, document, estimated=aggregate.usage_estimated)
     return document
 
 
@@ -831,6 +969,7 @@ def post_streaming(
                         raise DependencyUnavailable(
                             "%s returned a non-JSON response" % label
                         ) from exc
+                    _Aggregate(live, label=label).complete_json(document)
                     _report_live_usage(live, document)
                     return document
                 return consume_event_stream(

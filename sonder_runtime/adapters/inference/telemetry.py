@@ -1,8 +1,6 @@
 """Privacy-safe normalization of backend inference measurements."""
 from __future__ import annotations
 
-import math
-
 from ...application.ports.model_gateway import (
     InferenceTelemetry,
     sanitize_draft_token_pair,
@@ -17,10 +15,9 @@ _MAX_RATE = 1_000_000.0
 def _number(value, *, maximum: float) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    result = float(value)
-    if not math.isfinite(result) or result < 0 or result > maximum:
+    if not 0 <= value <= maximum:  # Check even very large JSON integers before conversion.
         return None
-    return result
+    return float(value)
 
 
 def _milliseconds(value) -> float | None:
@@ -290,4 +287,69 @@ def from_openai_compatible(payload: dict, *, with_usage: bool = False) -> Infere
     return telemetry if any(value is not None for value in telemetry.__dict__.values()) else None
 
 
-__all__ = ["from_ollama", "from_openai_compatible"]
+def stream_measurements(
+    usage: dict, timings: dict, progress: dict, *, decoding: bool,
+) -> dict[str, int | float]:
+    """One provider snapshot, before legacy accounting fills absent counts with zero.
+
+    Never pass through upstream maps, choice data, request IDs or arbitrary
+    detail keys. In particular prompt_n can be either a total or just the
+    new work, so only an explicit total is suitable for a context gauge.
+    """
+    prompt = _count(usage.get("prompt_tokens"))
+    if prompt is None:
+        prompt = _count(usage.get("input_tokens"))
+    if prompt is None:
+        prompt = _count(timings.get("prompt_total_n"))
+    output = _count(usage.get("completion_tokens"))
+    if output is None:
+        output = _count(usage.get("output_tokens"))
+    predicted = _count(timings.get("predicted_n"))
+    if predicted is not None and (output is None or predicted > output):
+        output = predicted
+    details = usage.get("prompt_tokens_details")
+    cached = _count(details.get("cached_tokens")) if isinstance(details, dict) else None
+    if cached is None:
+        cached = _count(timings.get("cache_n"))
+    total = _count(progress.get("total"))
+    processed = _count(progress.get("processed"))
+    cache = _count(progress.get("cache"))
+    work = None
+    if (total is not None and processed is not None and cache is not None
+            and cache <= processed <= total and prompt in (None, total) and cached in (None, cache)):
+        prompt, cached = total, cache
+        if not decoding or processed == total:
+            work = processed - cache
+    if prompt is not None and cached is not None and cached > prompt:
+        cached = None
+    uncached = prompt - cached if prompt is not None and cached is not None else None
+    prompt_ms = _milliseconds(timings.get("prompt_ms"))
+    if prompt_ms is None and work is not None:
+        prompt_ms = _milliseconds(progress.get("time_ms"))
+        prompt_rate = _derived_rate(work, prompt_ms) if work else None
+    else:
+        work = None
+        prompt_rate = _uncached_prompt_rate(
+            timings.get("prompt_per_second"), prompt_tokens=prompt, cached_tokens=cached,
+            uncached_tokens=uncached, prompt_n=_count(timings.get("prompt_n")), prompt_ms=prompt_ms,
+        )
+    # A later usage-only frame can supersede a partial timing sample. Never
+    # divide the newer count by the older, shorter duration.
+    eval_ms = _milliseconds(timings.get("predicted_ms"))
+    decode_rate = _reported_or_derived_rate(timings.get("predicted_per_second"), output, eval_ms)
+    if predicted is not None and predicted != output:
+        eval_ms = decode_rate = None
+    fields = {
+        "prompt_tokens": prompt, "output_tokens": output,
+        "prompt_cached_tokens": cached, "prompt_uncached_tokens": uncached,
+        "prompt_processed_tokens": work,
+        "prompt_eval_ms": prompt_ms, "eval_ms": eval_ms,
+        "prompt_tokens_per_second": prompt_rate, "output_tokens_per_second": decode_rate,
+        "backend_total_ms": _milliseconds(timings.get("total_ms")),
+        "load_ms": _milliseconds(timings.get("load_ms")),
+        "ttft_ms": _milliseconds(timings.get("ttft_ms")),
+    }
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+__all__ = ["from_ollama", "from_openai_compatible", "stream_measurements"]

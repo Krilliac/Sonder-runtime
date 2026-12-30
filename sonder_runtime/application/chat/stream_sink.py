@@ -60,6 +60,7 @@ class LiveTurnStream:
         *,
         write_reasoning: Callable[[str], bool] | None = None,
         write_tool_call: Callable[[dict[str, object]], bool] | None = None,
+        write_telemetry: Callable[[dict[str, int | float]], bool] | None = None,
         client_gone: Callable[[], bool] | None = None,
         hold_marker: str | None = None,
         hold_prefix: str | None = None,
@@ -68,6 +69,14 @@ class LiveTurnStream:
         self._write = write
         self._write_reasoning = write_reasoning
         self._write_tool_call = write_tool_call
+        self._write_telemetry = write_telemetry
+        self._measurement_calls = 0
+        self.usage_estimated = False
+        self.output_usage_incomplete = False
+        self._multiple_claims = False
+        self.telemetry_seq = 0
+        self._telemetry: dict[str, int | float] | None = None
+        self._json_answer: str | None = None
         self._client_gone = client_gone
         self._hold_marker = hold_marker or None
         self._hold_prefix = hold_prefix or None
@@ -116,6 +125,7 @@ class LiveTurnStream:
         # Atomic: delegated children run in threads that inherit the stream.
         with self._claim_lock:
             if self._claimed:
+                self._multiple_claims = True
                 return False
             self._claimed = True
             return True
@@ -196,6 +206,46 @@ class LiveTurnStream:
             self.first_delta_at = self._clock()
         self.tool_call_deltas_forwarded += 1
         return True
+
+    def begin_telemetry(self) -> bool:
+        """Only one upstream exchange can unambiguously describe this answer."""
+        if self._write_telemetry is None:
+            return False
+        with self._claim_lock:
+            self._measurement_calls += 1
+            self._telemetry = None
+            self._json_answer = None
+            return self._measurement_calls == 1
+
+    def emit_telemetry(self, sample: dict[str, int | float]) -> bool:
+        """Measurements carry the same completion ID but never start the TTFT clock."""
+        if self.cancelled:
+            return False
+        if self._measurement_calls == 1 and self._write_telemetry is not None:
+            if not self._write_telemetry({**sample, "seq": self.telemetry_seq + 1}):
+                self._gone = True
+                return False
+            self.telemetry_seq += 1
+        return True
+
+    def finish_telemetry(
+        self, sample: dict[str, int | float], *, json_answer: str | None = None,
+        output_incomplete: bool = False,
+    ) -> None:
+        """Only a successfully completed generation may appear in a receipt."""
+        with self._claim_lock:
+            if self._measurement_calls == 1 and not self._gone:
+                self.output_usage_incomplete = output_incomplete
+                self._telemetry = {**sample, "seq": self.telemetry_seq} if sample else None
+                self._json_answer = json_answer
+
+    def telemetry_for(self, final: str) -> dict[str, int | float] | None:
+        """Do not attach a superseded attempt's measurements to a replacement answer."""
+        answer = self.generated if self._json_answer is None else self._json_answer
+        if (self._telemetry and not self._multiple_claims and not self.tool_call_deltas_forwarded
+                and answer.strip() and answer.strip() == str(final or "").strip()):
+            return dict(self._telemetry)
+        return None
 
     def reconcile(self, final: str) -> tuple[str, bool]:
         """``(text still to send, revised)`` for the turn's final answer."""
