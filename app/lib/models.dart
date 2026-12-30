@@ -1,3 +1,5 @@
+import 'chat/turn_stats.dart';
+
 /// Core data model for a single chat turn.
 enum Role { user, assistant, system }
 
@@ -664,6 +666,7 @@ class ChatToolRun {
   final bool denied;
   final String error;
   final String output;
+  final int? elapsedMs;
 
   const ChatToolRun({
     required this.id,
@@ -680,6 +683,7 @@ class ChatToolRun {
     this.denied = false,
     this.error = '',
     this.output = '',
+    this.elapsedMs,
   });
 
   Map<String, Object> toJson() => {
@@ -698,6 +702,7 @@ class ChatToolRun {
         if (denied) 'denied': true,
         if (error.isNotEmpty) 'error': _boundedMetadataText(error, 1024),
         if (output.isNotEmpty) 'output': _boundedMetadataText(output, 4096),
+        if (elapsedMs != null) 'elapsed_ms': elapsedMs!,
       };
 
   factory ChatToolRun.fromJson(Map<String, dynamic> json) {
@@ -724,6 +729,7 @@ class ChatToolRun {
       denied: json['denied'] == true,
       error: restoredError,
       output: _boundedMetadataText(json['output'], 4096),
+      elapsedMs: metricCount(json['elapsed_ms']),
     );
   }
 
@@ -744,7 +750,8 @@ class ChatToolRun {
           ok == other.ok &&
           denied == other.denied &&
           error == other.error &&
-          output == other.output;
+          output == other.output &&
+          elapsedMs == other.elapsedMs;
 
   @override
   int get hashCode => Object.hash(
@@ -762,6 +769,7 @@ class ChatToolRun {
         denied,
         error,
         output,
+        elapsedMs,
       );
 }
 
@@ -782,6 +790,9 @@ class ChatMessage {
   /// Structured, content-free receipt/usage evidence for this assistant turn.
   final ChatResponseMetadata? responseMetadata;
 
+  /// Client-side turn measurements; never included in [toWire].
+  final TurnStats? stats;
+
   /// Client/server diagnostics kept out of assistant content and model history.
   final String diagnostic;
 
@@ -795,6 +806,7 @@ class ChatMessage {
     this.error = false,
     this.reasoning = '',
     this.responseMetadata,
+    this.stats,
     this.diagnostic = '',
     this.toolRuns = const [],
   });
@@ -805,6 +817,8 @@ class ChatMessage {
     bool? error,
     String? reasoning,
     ChatResponseMetadata? responseMetadata,
+    TurnStats? stats,
+    bool clearStats = false,
     String? diagnostic,
     List<ChatToolRun>? toolRuns,
   }) {
@@ -815,6 +829,7 @@ class ChatMessage {
       error: error ?? this.error,
       reasoning: reasoning ?? this.reasoning,
       responseMetadata: responseMetadata ?? this.responseMetadata,
+      stats: clearStats ? null : stats ?? this.stats,
       diagnostic: diagnostic ?? this.diagnostic,
       toolRuns: toolRuns ?? this.toolRuns,
     );
@@ -862,6 +877,7 @@ class ChatMessage {
         'reasoning': reasoning,
         if (responseMetadata != null)
           'response_metadata': responseMetadata!.toJson(),
+        if (stats != null) 'turn_stats': stats!.toJson(),
         'diagnostic': diagnostic,
         if (toolRuns.isNotEmpty)
           'tool_runs': toolRuns.map((t) => t.toJson()).toList(),
@@ -892,6 +908,7 @@ class ChatMessage {
             )
           : null,
       diagnostic: json['diagnostic']?.toString() ?? '',
+      stats: roleName == 'assistant' ? TurnStats.fromJson(json['turn_stats']) : null,
       toolRuns: toolRuns,
     );
   }

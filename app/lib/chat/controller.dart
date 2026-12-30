@@ -24,6 +24,7 @@ import 'session_effort.dart';
 import 'session_persona.dart';
 import 'session_temperature.dart';
 import 'session_top_k.dart';
+import 'turn_stats.dart';
 
 /// One transcript row: a stored [message] plus client-only facts that are
 /// never persisted or sent (a stable id for keys, whether Retry applies,
@@ -54,6 +55,7 @@ class LiveTurn {
   final String phase;
   final String model;
   final int? tokensIn;
+  final TurnStats? stats;
 
   /// Why the server is holding the turn (plain text), or null. Set by a
   /// status comment, cleared by the first answer text.
@@ -72,6 +74,7 @@ class LiveTurn {
     this.phase = 'routing',
     this.model = '',
     this.tokensIn,
+    this.stats,
     this.waitStatus,
     this.toolCalls = const [],
     this.elapsedSeconds = 0,
@@ -80,6 +83,7 @@ class LiveTurn {
   LiveTurn copyWith({
     String? phase,
     int? tokensIn,
+    TurnStats? stats,
     int? elapsedSeconds,
     String? waitStatus,
     bool clearWaitStatus = false,
@@ -90,6 +94,7 @@ class LiveTurn {
         phase: phase ?? this.phase,
         model: model,
         tokensIn: tokensIn ?? this.tokensIn,
+        stats: stats ?? this.stats,
         waitStatus: clearWaitStatus ? null : waitStatus ?? this.waitStatus,
         toolCalls: toolCalls ?? this.toolCalls,
         elapsedSeconds: elapsedSeconds ?? this.elapsedSeconds,
@@ -228,6 +233,9 @@ ChatMessage _withServerAnswer(ChatMessage local, ChatMessage server) {
   if (local.content == server.content) return local;
   return local.copyWith(
     content: server.content,
+    // The replay replaced a partial or revised answer. Its old measurements
+    // describe different visible text and must not follow the replacement.
+    clearStats: true,
     error: false,
     diagnostic: local.error ? '' : null,
   );
@@ -876,6 +884,7 @@ ChatToolRun toolRunFromEvent(ChatStreamToolEvent e) {
     denied: e.denied,
     error: _boundedRedacted(e.error ?? '', 1024),
     output: _boundedRedacted(resultText, 4096),
+    elapsedMs: metricCount(e.result?.elapsedMs),
   );
 }
 
@@ -903,8 +912,9 @@ ChatStreamToolEvent toolEventFromRun(ChatToolRun run) {
     denied: run.denied,
     state: state,
     error: error,
-    result: run.output.isNotEmpty
-        ? ToolRunResult(ok: run.ok ?? (state == 'done'), output: run.output)
+    result: run.output.isNotEmpty || run.elapsedMs != null
+        ? ToolRunResult(ok: run.ok ?? (state == 'done'), output: run.output,
+            elapsedMs: run.elapsedMs)
         : null,
   );
 }
@@ -1022,6 +1032,32 @@ class ChatController extends ChangeNotifier {
   /// The thread whose turn is streaming, or null when none is. It need not
   /// be the current thread: the person may have switched away mid-turn.
   String? get turnThreadId => _turn == null ? null : _turnThreadId;
+
+  // A selector like "sonder" can resolve differently under a new account,
+  // project or server. Bind gauge evidence in memory only, without storing
+  // host or credential identifiers alongside a message. Reloaded messages
+  // retain their own statistics but cannot override a fresh status poll.
+  final _contextOwners = Expando<(int, String, String)>();
+  (int, String, String)? _liveOwner;
+
+  TurnStats? get contextStats {
+    final owner = (_backendGeneration, sessionFor(_currentThreadId), _project);
+    if (turnThreadId == _currentThreadId) {
+      final stats = live.value?.stats;
+      return _liveOwner == owner && stats?.requestedModel == _model
+          ? stats
+          : null;
+    }
+    final last = _entries.lastOrNull?.message;
+    final stats = last?.stats;
+    if (last == null || stats == null || last.error ||
+        last.role != Role.assistant || last.responseMetadata?.cache == 'hit' ||
+        (last.responseMetadata?.modelCalls ?? 0) > 1 ||
+        stats.requestedModel != _model || _contextOwners[stats] != owner) {
+      return null;
+    }
+    return stats;
+  }
 
   bool verboseErrors = false;
 
@@ -1317,6 +1353,7 @@ class ChatController extends ChangeNotifier {
     if (messages.isEmpty) return 0;
     var chars = 0;
     for (final m in messages) {
+      if (m.error || m.pending) continue;
       chars += ChatMessage.stripInlineDataImages(m.content).length + 16;
     }
     return (chars + 3) ~/ 4;
@@ -1329,7 +1366,8 @@ class ChatController extends ChangeNotifier {
     final localMsgs = currentThread.messages;
     final localTokens = _localThreadTokens(localMsgs);
     final sameSession =
-        serverCtx.session.isEmpty || serverCtx.session == currentSession;
+        (serverCtx.session.isEmpty || serverCtx.session == currentSession) &&
+        (serverCtx.project.isEmpty || serverCtx.project == _project);
     // Never show another session's stale usage (e.g. "default" at 27%) on a
     // brand-new or switched thread. When on the same session, take the higher
     // of the server's tracked count and the live local message estimate.
@@ -1369,12 +1407,15 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     final requestedSession = sessionFor(_currentThreadId);
     final requestedProject = _project;
+    bool stale() => _disposed || generation != _backendGeneration ||
+        requestedSession != sessionFor(_currentThreadId) ||
+        requestedProject != _project;
     try {
       final info = await backend.systemInfo(
         sessionId: requestedSession,
         project: requestedProject,
       );
-      if (_disposed || generation != _backendGeneration) return;
+      if (stale()) return;
       status.value = _withThreadContext(info);
       _dropAgentIfNotAllowed();
       _setConnection(ConnectionStatus(
@@ -1386,7 +1427,7 @@ class ChatController extends ChangeNotifier {
         unawaited(syncServerSessions());
       }
     } catch (e) {
-      if (_disposed || generation != _backendGeneration) return;
+      if (stale()) return;
       status.value = null;
       _setConnection(ConnectionStatus.fromError(e, backend.serverUrl));
     } finally {
@@ -2534,14 +2575,18 @@ class ChatController extends ChangeNotifier {
     _pendingId = _entries.last.id;
     _turnThreadId = _currentThreadId;
     final requestModel = _isSlashCommand(trimmed) ? 'sonder' : _model;
-    live.value = LiveTurn(startedAt: DateTime.now(), model: requestModel);
+    final meter = TurnMeter(_localThreadTokens(history), requestModel);
+    live.value = LiveTurn(startedAt: DateTime.now(), model: requestModel,
+        stats: meter.snapshot(0));
     _liveTimer?.cancel();
     _liveTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       final current = live.value;
       if (current == null) return;
       final wall = DateTime.now().difference(current.startedAt).inSeconds;
       final next = current.elapsedSeconds + 1;
-      live.value = current.copyWith(elapsedSeconds: wall > next ? wall : next);
+      final seconds = wall > next ? wall : next;
+      live.value = current.copyWith(elapsedSeconds: seconds,
+          stats: meter.snapshot(seconds * 1000));
     });
 
     final tempSession = sessionFor(_currentThreadId);
@@ -2570,6 +2615,7 @@ class ChatController extends ChangeNotifier {
     );
     _handledClientCalls.clear();
     final turnGeneration = _backendGeneration;
+    _liveOwner = (turnGeneration, request.sessionId, request.project);
     final done = Completer<void>();
     _turnDone = done;
     final turn = _backend.startTurn(request);
@@ -2583,6 +2629,7 @@ class ChatController extends ChangeNotifier {
 
     final buffer = StringBuffer();
     final reasoningBuffer = StringBuffer();
+    var inlineImage = false;
     _turnSub = turn.events.listen(
       (event) {
         if (_disposed ||
@@ -2591,8 +2638,15 @@ class ChatController extends ChangeNotifier {
           return;
         }
         switch (event) {
-          case TurnPhase(:final phase, :final tokensIn):
+          case TurnPhase(:final phase, :final tokensIn, :final localFallback):
+            // The status poll continues to describe the configured server.
+            if (localFallback) _liveOwner = null;
             live.value = live.value?.copyWith(phase: phase, tokensIn: tokensIn);
+          case TurnTelemetry(:final stats, :final sequence):
+            if (meter.observe(stats, sequence)) {
+              live.value = live.value?.copyWith(
+                  stats: meter.snapshot(_liveElapsedMs() ?? 0));
+            }
           case TurnStatus(:final text):
             final current = live.value;
             if (current == null) break;
@@ -2607,7 +2661,11 @@ class ChatController extends ChangeNotifier {
               live.value = current.copyWith(waitStatus: text);
             }
           case TurnTool(:final tool):
+            meter.tool(tool.callId.isEmpty ? tool.id : tool.callId,
+                tool.result?.elapsedMs);
             _handleTurnTool(turn, tool, turnGeneration);
+            live.value = live.value?.copyWith(
+                stats: meter.snapshot(_liveElapsedMs() ?? 0));
           case TurnReasoningDelta(:final text):
             if (live.value?.waitStatus != null) {
               live.value = live.value?.copyWith(clearWaitStatus: true);
@@ -2615,11 +2673,18 @@ class ChatController extends ChangeNotifier {
             reasoningBuffer.write(text);
             _updatePendingReasoning(reasoningBuffer.toString());
           case TurnDelta(:final text):
-            if (live.value?.waitStatus != null) {
-              live.value = live.value?.copyWith(clearWaitStatus: true);
-            }
+            final before = buffer.length;
             buffer.write(text);
-            _updatePending(buffer.toString());
+            final partial = buffer.toString();
+            // Do not count generated image bytes as language. Look back
+            // across the fragment boundary without rescanning the answer.
+            inlineImage = inlineImage || partial.contains('data:image/',
+                before > 10 ? before - 10 : 0);
+            final elapsed = _liveElapsedMs() ?? 0;
+            if (!inlineImage) meter.answer(partial.length, elapsed);
+            live.value = live.value?.copyWith(clearWaitStatus: true,
+                stats: meter.snapshot(elapsed));
+            _updatePending(partial);
           case TurnDone(:final reply):
             final effectiveReply =
                 reply.reasoning.isEmpty && reasoningBuffer.isNotEmpty
@@ -2627,9 +2692,13 @@ class ChatController extends ChangeNotifier {
                         text: reply.text,
                         reasoning: reasoningBuffer.toString().trim(),
                         metadata: reply.metadata,
+                        stats: reply.stats,
+                        allowStreamTiming: reply.allowStreamTiming,
+                        localNoticeChars: reply.localNoticeChars,
                       )
                     : reply;
-            _finishOk(turn, effectiveReply, expectedGeneration: turnGeneration);
+            _finishOk(turn, effectiveReply, meter,
+                expectedGeneration: turnGeneration);
         }
       },
       onError: (Object e, StackTrace _) {
@@ -3350,6 +3419,7 @@ class ChatController extends ChangeNotifier {
     _turn = null;
     _turnSub?.cancel();
     _turnSub = null;
+    _liveOwner = null;
     live.value = null;
     final done = _turnDone;
     _turnDone = null;
@@ -3393,7 +3463,8 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  void _finishOk(ChatTurn turn, ChatReply reply, {int? expectedGeneration}) {
+  void _finishOk(ChatTurn turn, ChatReply reply, TurnMeter meter,
+      {int? expectedGeneration}) {
     final generation = expectedGeneration ?? _backendGeneration;
     if (_disposed || generation != _backendGeneration) return;
     final sent = _tempInFlight;
@@ -3466,7 +3537,22 @@ class ChatController extends ChangeNotifier {
       content: reply.text.isEmpty ? '(empty response)' : reply.text,
       reasoning: reply.reasoning,
       responseMetadata: reply.metadata,
+      // A background-work acknowledgement is not the generated answer.
+      stats: reply.metadata?.workRunning == true ? null : meter.snapshot(
+        elapsed ?? 0,
+        finished: true,
+        confirmed: reply.stats,
+        answerChars: ChatMessage.stripInlineDataImages(
+            reply.text.substring(reply.localNoticeChars)).length,
+        allowStreamTiming: reply.allowStreamTiming,
+        toolCount: (reply.metadata?.toolCalls ?? 0) > 0
+            ? reply.metadata!.toolCalls : null,
+      ),
     );
+    final stats = message.stats;
+    if (stats != null && reply.localNoticeChars == 0) {
+      _contextOwners[stats] = _liveOwner;
+    }
     _endTurn();
     unawaited(_deliver(message,
         elapsedMs: elapsed,

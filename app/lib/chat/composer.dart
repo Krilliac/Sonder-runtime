@@ -341,8 +341,8 @@ class ChatComposer extends StatelessWidget {
   /// Lists agent mode in the execution-mode picker (developer or admin).
   final bool executionModeAgentAllowed;
 
-  /// The status poll, for the context ring; null leaves the ring out.
-  final ValueListenable<SystemInfo?>? status;
+  /// One thread-scoped projection shared with the open sheet and status line.
+  final ValueListenable<ContextReading?>? reading;
 
   /// Submits a slash command (such as `/compact` from the context sheet)
   /// through the composer's normal submit path.
@@ -384,7 +384,7 @@ class ChatComposer extends StatelessWidget {
     this.onExecutionModeChanged,
     this.alwaysShowExecutionMode = false,
     this.executionModeAgentAllowed = false,
-    this.status,
+    this.reading,
     this.onSubmitCommand,
     this.replyStreaming,
   });
@@ -539,13 +539,9 @@ class _ComposerSurfaceState extends State<_ComposerSurface> {
       key: const Key('composer-surface'),
       duration: SonderMotion.of(context, SonderMotion.fast),
       curve: SonderMotion.standard,
-      decoration: BoxDecoration(
-        color: tokens.panel,
-        borderRadius: BorderRadius.circular(SonderRadius.composer),
-        border: Border.all(
-          color: focused ? tokens.accentText : tokens.hairline,
-        ),
-        boxShadow: tokens.lift,
+      decoration: tokens.chatSurface(
+        radius: SonderRadius.composer,
+        focused: focused,
       ),
       child: widget.child,
     );
@@ -565,7 +561,7 @@ class _ControlStrip extends StatelessWidget {
     return LayoutBuilder(builder: (context, constraints) {
       // A very narrow strip leaves the ring out; the status line under the
       // composer still states the context.
-      final status = constraints.maxWidth >= 320 ? c.status : null;
+      final reading = constraints.maxWidth >= 320 ? c.reading : null;
       final showExecutionMode = c.onExecutionModeChanged != null &&
           (c.alwaysShowExecutionMode ||
               normalizeExecutionMode(c.executionMode) != null) &&
@@ -649,11 +645,11 @@ class _ControlStrip extends StatelessWidget {
                   agentAllowed: c.executionModeAgentAllowed,
                 ),
               ),
-            if (status != null)
+            if (reading != null)
               LayoutId(
                 id: _StripSlot.ring,
                 child: _ContextRing(
-                  status: status,
+                  reading: reading,
                   showPercent: c.desktop,
                   replyStreaming: c.replyStreaming,
                   onPreviewCompaction: c.onSubmitCommand == null
@@ -1060,12 +1056,12 @@ String? contextUsageText(ContextHealth? ctx) {
 /// 90%. Hidden while the server does not report context (an account without
 /// host-wide status, offline).
 class _ContextRing extends StatelessWidget {
-  final ValueListenable<SystemInfo?> status;
+  final ValueListenable<ContextReading?> reading;
   final bool showPercent;
   final VoidCallback? onPreviewCompaction;
   final ValueListenable<bool>? replyStreaming;
   const _ContextRing({
-    required this.status,
+    required this.reading,
     this.showPercent = false,
     this.onPreviewCompaction,
     this.replyStreaming,
@@ -1074,12 +1070,17 @@ class _ContextRing extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
-    return ValueListenableBuilder<SystemInfo?>(
-      valueListenable: status,
-      builder: (context, info, _) {
-        final ctx = info?.context;
-        final words = contextUsageText(ctx);
-        if (ctx == null || words == null) return const SizedBox.shrink();
+    return ValueListenableBuilder<ContextReading?>(
+      valueListenable: reading,
+      builder: (context, value, _) {
+        final ctx = value?.health;
+        final summary = contextUsageText(ctx);
+        if (ctx == null || value == null || summary == null) {
+          return const SizedBox.shrink();
+        }
+        final words = value.sessionOnly
+            ? summary
+            : '$summary\n${value.source}';
         final limit =
             ctx.contextLimit > 0 ? ctx.contextLimit : ctx.nativeContextLimit;
         final used = ctx.estimatedTokens < 0 ? 0 : ctx.estimatedTokens;
@@ -1091,15 +1092,14 @@ class _ContextRing extends StatelessWidget {
           excludeFromSemantics: true,
           child: Semantics(
             button: true,
-            label: words,
+            label: '$summary, ${value.source}',
             child: Material(
               type: MaterialType.transparency,
               child: InkWell(
                 borderRadius: BorderRadius.circular(SonderRadius.pill),
                 onTap: () => unawaited(showContextSheet(
                   context,
-                  health: ctx,
-                  usageText: words,
+                  reading: reading,
                   onPreviewCompaction: onPreviewCompaction,
                   replyStreaming: replyStreaming,
                 )),

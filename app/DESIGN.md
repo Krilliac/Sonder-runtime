@@ -81,6 +81,27 @@ A kind always shows its glyph and word; colour never carries status alone, and t
 
 `lib/ui/status_line.dart` ports the three line formats with style.py's field and drop order, measured in cells: the status strip (`code · sonder:latest · manual · ctx 2.1k/8.2k · 2 agents`; the mode word is never dropped), the live line (`◈ working · routing · 12s · sonder:latest`, with Stop as a button beside it) and the answer footer (`done 61.2s · 2 model calls · 2.6k→143 tok`). `test/status_line_test.dart` asserts exact strings captured from style.py. `lib/ui/status_row.dart` draws a status row (glyph, word, label, value) that stacks the value under the label below 480px.
 
+## Chat surfaces and statistics
+
+The composer and user turns use the theme's matte surface, with a light Iris
+wash, a shallow shadow and a focus rim on the composer. The reading column
+stays open behind assistant text. Only the composer and controls use an
+outline. The finish uses translucent paint over the canvas so scrolling a
+long conversation does not require a backdrop filter on every message.
+
+Live statistics follow the stream. The open book marks input and changes to
+a bolt for output. Only a measured prompt progress sample earns a progress
+bar. Routing, waiting for approval, using a tool and receiving a keep-alive
+do not imply a prefill rate. The answer keeps a compact output count, speed
+and elapsed time beside the existing actions. Statistics opens the prompt,
+generation and task breakdown, with the original receipt one step deeper.
+Older conversations retain their existing footer.
+
+The context ring, open context sheet and status line share one reading for
+the current conversation. The sheet identifies the source and remaining
+capacity. A request count includes history, so it replaces the session
+estimate for that request. Counts from consecutive replies are never added.
+
 ## Notices & approvals
 `WorkspaceNotice(kind:, title:, detail:, hint:, actions:)` is the app's port of the REPL notice: `⊘ refused  /write notes.txt`, then the detail, a muted `hint:` line and the actions, with titles starting in one column. warn uses `warn` (not danger), ok uses `ok`, error and refused use `danger`. Its semantics label starts with the word ("refused: …") and it is a live region. The legacy `message:`/`tone:` form still compiles and maps info → note, success → ok, warning → warn.
 

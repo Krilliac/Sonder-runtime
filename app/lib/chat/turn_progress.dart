@@ -1,7 +1,7 @@
 /// What an in-flight turn is doing, from what the server actually reports.
 ///
-/// The chat SSE stream carries no phase events: it commits early (response
-/// headers, then `: keep-alive` comments) and then sends answer deltas. The
+/// The stream can report numeric prefill and decode progress separately.
+/// Opening the connection or seeing a keep-alive is not prefill evidence. The
 /// server's activity tracker, which the chat status poll already reads
 /// once a second during a turn (`GET /v1/sonder/status`, local owner and
 /// administrators), records the turn's span: model calls, tool calls,

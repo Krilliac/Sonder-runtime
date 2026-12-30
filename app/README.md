@@ -37,10 +37,18 @@ through Sonder Runtime's bounded authenticated launcher. See
   and conversation memory (history is threaded to the server). Each completed
   turn preserves the server's content-free response receipt, usage totals,
   aggregate activity status, resolved model/tier, and cache result in a
-  collapsed **Response details** panel. These diagnostics survive local chat
+  collapsed **Statistics** panel under **Runtime receipt**. Older replies
+  keep their **Response details** panel. These diagnostics survive local chat
   history without being replayed to the model; local error bubbles are likewise
   excluded from later model-visible history.
-- **Inference picker** in the title bar — select the `sonder` local route or a
+- **Live statistics** show input processing when the provider reports it,
+  output tokens, generation speed and time to first token. **First text**
+  is the latency observed in the app when the server supplies no TTFT.
+  **Est.** marks local estimates based on visible text length and delivery
+  time. Buffered replies can have counts without a rate. Tool times are
+  summed across distinct calls and may overlap. Tap the context ring to see
+  the usage source, remaining capacity and compaction preview.
+- **Inference picker** in the composer - select the `sonder` local route or a
   model/tier exposed by the server. The list comes from `/v1/models`. Grounded
   outcomes feed memory and training-data preparation; actual adapter-weight
   updates happen only in an explicit PEFT training run.
@@ -377,6 +385,18 @@ for the development-only cleartext opt-in.
 need HTTPS, and plain HTTP is accepted only for the numeric loopback addresses
 `127.x.x.x` and `::1` (which is what `adb reverse` gives a development build).
 The name `localhost` does not count as loopback for sign-in.
+
+## Preview chat statistics
+
+From `app`, run the chat entry point against an in-memory event stream.
+The test sends through the composer, inspects the live context sheet, then
+reopens the saved conversation and expands Statistics and Runtime receipt.
+It writes wide dark and narrow light screenshots under `build/chat-preview`.
+It does not start a server or require a model.
+
+```powershell
+flutter test --no-pub --concurrency=1 --dart-define=SONDER_CHAT_PREVIEW=true test/chat_statistics_app_test.dart
+```
 
 ## Build it yourself
 

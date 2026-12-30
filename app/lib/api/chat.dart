@@ -2,6 +2,7 @@
 /// streaming paths.
 library;
 
+import '../chat/turn_stats.dart';
 import '../models.dart';
 
 /// One assistant turn: the answer, plus the model's reasoning when the
@@ -10,8 +11,20 @@ class ChatReply {
   final String text;
   final String reasoning;
   final ChatResponseMetadata? metadata;
+  final TurnStats? stats;
+  final bool allowStreamTiming;
 
-  const ChatReply({required this.text, this.reasoning = '', this.metadata});
+  /// Length of a locally added route warning, never part of model output.
+  final int localNoticeChars;
+
+  const ChatReply({
+    required this.text,
+    this.reasoning = '',
+    this.metadata,
+    this.stats,
+    this.allowStreamTiming = true,
+    this.localNoticeChars = 0,
+  });
 
   bool get hasReasoning => reasoning.trim().isNotEmpty;
 
@@ -27,6 +40,22 @@ class ChatReply {
 
 Map<String, dynamic> _map(Object? value) =>
     value is Map ? Map<String, dynamic>.from(value) : const <String, dynamic>{};
+
+/// Sonder Inference can explicitly mark synthetic, estimated counts.
+/// The marker may arrive before the usage-only frame.
+bool syntheticUsage(Map frame) {
+  bool flagged(Object? value) =>
+      value is Map &&
+      (value['token_counts_from_backend'] == false ||
+          value['synthetic'] == true);
+  final usage = frame['usage'];
+  final receipt = frame['sonder_receipt'];
+  return (receipt is Map && receipt['usage_estimated'] == true) ||
+      flagged(frame) ||
+      flagged(frame['sonder']) ||
+      flagged(usage) ||
+      (usage is Map && flagged(usage['sonder']));
+}
 
 /// Neutral text shown in place of the server's pending-run instructions.
 String workRunPlaceholder(String runId) =>
@@ -44,7 +73,13 @@ ChatResponseMetadata chatMetadataFrom(
   String content = '',
 }) {
   final receipt = _map(completion['sonder_receipt']);
-  final usage = _map(completion['usage']);
+  // The old receipt line requires complete totals. A partial response
+  // still has its prompt evidence in the individual statistics fields.
+  final usage = syntheticUsage(completion) ||
+          receipt['output_usage_incomplete'] == true ||
+          completion['output_usage_incomplete'] == true
+      ? const <String, dynamic>{}
+      : _map(completion['usage']);
   final activity = _map(completion['sonder_activity']);
   final work = _map(receipt['chat_work']);
   final headerElapsed = int.tryParse(headers['x-sonder-elapsed-ms'] ?? '');
@@ -87,6 +122,7 @@ ChatReply chatReplyFrom({
   Map<String, String> headers = const {},
   String finishReason = '',
   String warning = '',
+  bool streamed = false,
 }) {
   final reply = content.trimRight();
   final reasoning = completion['sonder_reasoning']?.toString().trim() ?? '';
@@ -101,9 +137,36 @@ ChatReply chatReplyFrom({
           ? metadata.acknowledgement
           : workRunPlaceholder(metadata.workRunId))
       : reply;
+  final receipt = _map(completion['sonder_receipt']);
+  final live = _map(receipt['live_stream']);
+  final runtime = completion.containsKey('sonder_receipt') ||
+      completion.containsKey('sonder_activity') ||
+      completion.containsKey('sonder_elapsed_ms');
+  // Legacy Runtime usage can include estimates or multiple model calls.
+  // Only the selected generation's receipt confirms its live samples.
+  // A direct OpenAI-compatible completion reports usage for this request.
+  final usage = _map(completion['usage']);
+  final cached = _map(usage['prompt_tokens_details'])['cached_tokens'];
+  final reported = runtime
+      ? _map(receipt['telemetry'])
+      : {
+          ..._map(completion['sonder_telemetry']),
+          if (usage['prompt_tokens'] != null)
+            'prompt_tokens': usage['prompt_tokens'],
+          if (usage['completion_tokens'] != null)
+            'output_tokens': usage['completion_tokens'],
+          if (cached != null) 'prompt_cached_tokens': cached,
+        };
+  final revised = live['revised'] == true;
   return ChatReply(
     text: warning.isEmpty ? text : '$warning\n\n$text',
+    localNoticeChars: warning.isEmpty ? 0 : warning.length + 2,
     reasoning: reasoning,
     metadata: metadata.isEmpty ? null : metadata,
+    stats: revised || syntheticUsage(completion)
+        ? null
+        : TurnStats.fromTelemetry(reported,
+            firstTokenMs: metricMilliseconds(live['ttft_ms'])),
+    allowStreamTiming: streamed && !revised && (!runtime || live.isNotEmpty),
   );
 }

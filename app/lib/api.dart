@@ -2163,6 +2163,7 @@ class SonderApi implements SonderApiPort {
           .map((m) => m.toWire())
           .toList(),
       'stream': stream,
+      if (stream) 'stream_options': {'include_usage': true},
     });
   }
 
@@ -2412,11 +2413,16 @@ class SonderApi implements SonderApiPort {
         },
       );
       await for (final event in events) {
-        if (event is ChatStreamDone && warning.isNotEmpty) {
+        if (event is ChatStreamOpened && warning.isNotEmpty) {
+          yield ChatStreamOpened(event.headers, localFallback: true);
+        } else if (event is ChatStreamDone && warning.isNotEmpty) {
           yield ChatStreamDone(ChatReply(
             text: '$warning\n\n${event.reply.text}',
+            localNoticeChars: warning.length + 2,
             reasoning: event.reply.reasoning,
             metadata: event.reply.metadata,
+            stats: event.reply.stats,
+            allowStreamTiming: event.reply.allowStreamTiming,
           ));
         } else {
           yield event;

@@ -6,6 +6,7 @@ import '../ui/kit.dart' show SonderReveal;
 import '../ui/status_line.dart';
 import '../ui/status_vocab.dart';
 import 'controller.dart';
+import 'turn_statistics.dart';
 
 /// Seconds without output after which the live line says so (the stall
 /// cue) and suggests a faster route.
@@ -209,7 +210,11 @@ class _LiveLineViewState extends State<LiveLineView> {
     // The server's own reason for the wait, when it gave one, replaces the
     // generic slow-model hint. Plain text only.
     final hint = turn.waitStatus ?? const LiveState().slowHint;
-    final metrics = _metricsFor(turn);
+    // Production turns are timed by the controller, even when the chat page
+    // was hidden at first output. Custom backends may supply an older turn.
+    final stats = turn.stats;
+    final metrics = stats == null ? _metricsFor(turn) : null;
+    final inTool = turn.toolCalls.any((tool) => tool.state == 'running');
     final metricsSpeech = metrics == null
         ? ''
         : ', ${metrics.ttftLabel}'
@@ -278,7 +283,15 @@ class _LiveLineViewState extends State<LiveLineView> {
                 ),
             ],
           ),
-          if (metrics != null)
+          if (stats != null && !awaitingApproval && !inTool)
+            Padding(
+              padding: const EdgeInsets.only(
+                left: _glyphColumn + _glyphGap,
+                bottom: SonderSpace.sm,
+              ),
+              child: LiveStatistics(stats),
+            )
+          else if (metrics != null)
             Padding(
               padding: const EdgeInsets.only(
                 left: _glyphColumn + _glyphGap,

@@ -9,6 +9,7 @@ import '../settings.dart';
 import '../settings/timeouts.dart'
     show chatTimeoutDefaultSeconds, streamStallDefaultSeconds;
 import 'turn_progress.dart';
+import 'turn_stats.dart';
 
 export '../api/stream.dart' show ChatStreamToolEvent, ToolRunResult;
 
@@ -189,7 +190,14 @@ sealed class TurnEvent {
 class TurnPhase extends TurnEvent {
   final String phase;
   final int? tokensIn;
-  const TurnPhase(this.phase, {this.tokensIn});
+  final bool localFallback;
+  const TurnPhase(this.phase, {this.tokensIn, this.localFallback = false});
+}
+
+class TurnTelemetry extends TurnEvent {
+  final TurnStats stats;
+  final int sequence;
+  const TurnTelemetry(this.stats, {required this.sequence});
 }
 
 /// Why the turn is waiting, in the server's words (plain text), for example
@@ -631,15 +639,19 @@ class _ApiTurn implements ChatTurn {
       )) {
         if (_cancel.isCancelled) break;
         switch (event) {
-          case ChatStreamOpened():
+          case ChatStreamOpened(:final localFallback):
             // Headers arrive early for a model turn the server committed
             // to; routed work and slash commands send them with the answer.
-            if (_progress.opened()) _phase();
+            if (_progress.opened() || localFallback) {
+              _controller.add(TurnPhase(_progress.phase, localFallback: localFallback));
+            }
           case ChatStreamKeepAlive():
             // Proves the link is alive, not that the turn progressed.
             break;
           case ChatStreamStatus(:final text):
             _controller.add(TurnStatus(text));
+          case ChatStreamTelemetry(:final stats, :final sequence):
+            _controller.add(TurnTelemetry(stats, sequence: sequence));
           case ChatStreamReasoningDelta(:final text):
             if (text.isNotEmpty) {
               if (_progress.reasoned()) _phase();

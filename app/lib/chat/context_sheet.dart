@@ -5,6 +5,41 @@ import '../api.dart';
 import '../theme.dart';
 import '../ui/kit.dart' show Meter, StatusPill;
 import '../workspace_ui.dart' show StatusKind;
+import 'turn_stats.dart';
+
+/// A request's input already includes its history. Never add it to the
+/// session estimate, or sum the usage across earlier turns.
+class ContextReading {
+  final ContextHealth health;
+  final String source;
+  final bool sessionOnly;
+
+  const ContextReading._(this.health, this.source, {this.sessionOnly = false});
+
+  factory ContextReading(ContextHealth session, TurnStats? stats,
+      {required bool live}) {
+    final input = stats?.promptTokens;
+    final output = stats?.outputTokens;
+    if (stats == null ||
+        input == null ||
+        (!live && (stats.promptEstimated || output == null))) {
+      return ContextReading._(session, 'Session estimate', sessionOnly: true);
+    }
+    final exact = !stats.promptEstimated &&
+        !stats.outputEstimated &&
+        (output != null || stats.readingPrompt);
+    // A session estimate can include server context invisible to the app.
+    final baseline = stats.promptEstimated && input < session.estimatedTokens
+        ? session.estimatedTokens
+        : input;
+    final used = baseline + (output ?? 0);
+    final when = live ? 'Live' : 'Last request';
+    return ContextReading._(
+      session.copyWithUsage(estimatedTokens: used),
+      exact ? '$when · Provider usage' : '$when · Estimated usage',
+    );
+  }
+}
 
 String _grouped(int n) {
   final digits = n.abs().toString();
@@ -21,11 +56,29 @@ String _grouped(int n) {
 /// compaction preview is disabled and says why.
 Future<void> showContextSheet(
   BuildContext context, {
-  required ContextHealth health,
-  String? usageText,
+  required ValueListenable<ContextReading?> reading,
   VoidCallback? onPreviewCompaction,
   ValueListenable<bool>? replyStreaming,
 }) {
+  final initial = reading.value?.health;
+  final content = SingleChildScrollView(
+    child: ValueListenableBuilder<ContextReading?>(
+      valueListenable: reading,
+      builder: (context, current, _) {
+        if (current == null ||
+            current.health.session != initial?.session ||
+            current.health.project != initial?.project) {
+          return const Text('Context unavailable for this conversation.');
+        }
+        return ContextSheet(
+          health: current.health,
+          source: current.source,
+          onPreviewCompaction: onPreviewCompaction,
+          replyStreaming: replyStreaming,
+        );
+      },
+    ),
+  );
   final narrow = MediaQuery.sizeOf(context).width < 600;
   if (narrow) {
     return showModalBottomSheet<void>(
@@ -36,12 +89,7 @@ Future<void> showContextSheet(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(
               SonderSpace.xl, 0, SonderSpace.xl, SonderSpace.xl),
-          child: ContextSheet(
-            health: health,
-            usageText: usageText,
-            onPreviewCompaction: onPreviewCompaction,
-            replyStreaming: replyStreaming,
-          ),
+          child: content,
         ),
       ),
     );
@@ -60,12 +108,7 @@ Future<void> showContextSheet(
           label: 'Context breakdown',
           child: Padding(
             padding: const EdgeInsets.all(SonderSpace.xl),
-            child: ContextSheet(
-              health: health,
-              usageText: usageText,
-              onPreviewCompaction: onPreviewCompaction,
-              replyStreaming: replyStreaming,
-            ),
+            child: content,
           ),
         ),
       ),
@@ -77,7 +120,7 @@ Future<void> showContextSheet(
 /// compaction trigger that submits `/compact`.
 class ContextSheet extends StatelessWidget {
   final ContextHealth health;
-  final String? usageText;
+  final String source;
   final VoidCallback? onPreviewCompaction;
 
   /// True while a reply is streaming: `/compact` cannot be sent then, so the
@@ -87,7 +130,7 @@ class ContextSheet extends StatelessWidget {
   const ContextSheet({
     super.key,
     required this.health,
-    this.usageText,
+    required this.source,
     this.onPreviewCompaction,
     this.replyStreaming,
   });
@@ -105,16 +148,21 @@ class ContextSheet extends StatelessWidget {
     final used = health.estimatedTokens < 0 ? 0 : health.estimatedTokens;
     final fraction = limit > 0 ? (used / limit).clamp(0.0, 1.0) : 0.0;
     final percent = limit > 0 ? (used * 100 / limit).round() : 0;
-    final summary = usageText ??
-        (limit > 0
-            ? 'Context: ${_grouped(used)} of ${_grouped(limit)} tokens used '
-                '($percent%)'
-            : 'Context usage unavailable');
-    final statusWord = health.status.isEmpty ? 'unknown' : health.status;
+    final summary = limit > 0
+        ? 'Context: ${_grouped(used)} of ${_grouped(limit)} tokens used '
+            '($percent%)'
+        : 'Context usage unavailable';
+    final statusWord = fraction >= 0.90
+        ? 'hot'
+        : fraction >= 0.75
+            ? 'warm'
+            : health.status.isEmpty
+                ? 'unknown'
+                : health.status;
     final statusKind = switch (statusWord) {
       'healthy' => StatusKind.ok,
       'warm' => StatusKind.warn,
-      'hot' => StatusKind.warn,
+      'hot' => StatusKind.fail,
       _ => StatusKind.unknown,
     };
     final turnRatio = health.maxLiveTurns > 0
@@ -149,11 +197,19 @@ class ContextSheet extends StatelessWidget {
             ),
           ],
         ),
+        Text(source,
+            key: const Key('context-source'),
+            style: text.labelMedium?.copyWith(color: tokens.accentText)),
         const SizedBox(height: SonderSpace.xs),
-        Text(
-          summary,
-          style: text.bodySmall?.copyWith(color: tokens.text2),
-        ),
+        Text(summary, style: text.bodySmall?.copyWith(color: tokens.text2)),
+        if (limit > 0)
+          Text(
+            used > limit
+                ? '${_grouped(used - limit)} tokens over the limit'
+                : '${_grouped(limit - used)} tokens remaining',
+            key: const Key('context-remaining'),
+            style: text.bodySmall?.copyWith(color: tokens.muted),
+          ),
         const SizedBox(height: SonderSpace.lg),
         Meter(
           value: fraction,

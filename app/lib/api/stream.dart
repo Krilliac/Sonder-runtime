@@ -38,6 +38,7 @@ import '../chat/client_tool_payload.dart'
         clientToolApprovalDigest,
         formatClientArgsForDisplay,
         maxClientApprovalDisplayChars;
+import '../chat/turn_stats.dart';
 import '../local_manager_models.dart' show clientRiskRank;
 import 'chat.dart';
 import 'transport.dart';
@@ -102,7 +103,8 @@ sealed class ChatStreamEvent {
 /// The response headers arrived; the turn is committed on the server.
 class ChatStreamOpened extends ChatStreamEvent {
   final Map<String, String> headers;
-  const ChatStreamOpened(this.headers);
+  final bool localFallback;
+  const ChatStreamOpened(this.headers, {this.localFallback = false});
 }
 
 /// A keep-alive comment arrived. Carries no text; proves the link is alive.
@@ -117,6 +119,13 @@ class ChatStreamKeepAlive extends ChatStreamEvent {
 class ChatStreamStatus extends ChatStreamEvent {
   final String text;
   const ChatStreamStatus(this.text);
+}
+
+/// An absolute provider snapshot, scoped to this completion, never a delta.
+class ChatStreamTelemetry extends ChatStreamEvent {
+  final TurnStats stats;
+  final int sequence;
+  const ChatStreamTelemetry(this.stats, {required this.sequence});
 }
 
 /// Longest status text kept from a `: sonder-status` comment.
@@ -192,8 +201,7 @@ class ToolRunResult {
       ok: json['ok'] == true,
       returncode: rawRc is num ? rawRc.toInt() : int.tryParse('$rawRc'),
       timedOut: json['timed_out'] == true,
-      elapsedMs:
-          rawElapsed is num ? rawElapsed.toInt() : int.tryParse('$rawElapsed'),
+      elapsedMs: metricMilliseconds(rawElapsed is String ? int.tryParse(rawElapsed) : rawElapsed),
       stdoutTail: _boundedRawText(json['stdout_tail'], 12000),
       stderrTail: _boundedRawText(json['stderr_tail'], 12000),
       output: _boundedRawText(json['output'], 12000),
@@ -546,7 +554,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
         ok: okVal,
         returncode: rawRc is num ? rawRc.toInt() : null,
         timedOut: json['status'] == 'timeout',
-        elapsedMs: rawMs is num ? rawMs.toInt() : null,
+        elapsedMs: metricMilliseconds(rawMs),
       );
     }
     final rawDetailChars = json['detail_chars'];
@@ -672,6 +680,27 @@ class ChatStreamAccumulator {
   ChatStreamAccumulator({this.maxAnswerChars = defaultMaxStreamAnswerChars});
   final Map<String, dynamic> completion = {};
   String finishReason = '';
+  ChatStreamTelemetry? lastTelemetry;
+  int _sequence = 0;
+
+  // Usage can follow the finish chunk with choices: []. Partial updates
+  // cannot erase a previously reported counter or double-count a replay.
+  void _usage(Map raw) {
+    final current = completion['usage'] as Map<String, dynamic>? ?? <String, dynamic>{};
+    for (final key in const ['prompt_tokens', 'completion_tokens', 'total_tokens']) {
+      final count = metricCount(raw[key]);
+      if (count != null && count >= (current[key] ?? 0)) {
+        current[key] = count;
+        if (key == 'completion_tokens') completion.remove('output_usage_incomplete');
+      }
+    }
+    final details = raw['prompt_tokens_details'];
+    if (details is Map) {
+      final cached = metricCount(details['cached_tokens']);
+      if (cached != null) current['prompt_tokens_details'] = {'cached_tokens': cached};
+    }
+    if (current.isNotEmpty) completion['usage'] = current;
+  }
 
   /// Tool event parsed from the most recent [apply] call, if any.
   ChatStreamToolEvent? lastToolEvent;
@@ -689,6 +718,7 @@ class ChatStreamAccumulator {
   /// empty). Throws [SonderException] for an `object: error` frame.
   String apply(Map<String, dynamic> chunk) {
     lastToolEvent = null;
+    lastTelemetry = null;
     lastReasoningFragment = '';
     lastToolCallDeltas = const [];
     if (chunk['object'] == 'error') {
@@ -706,15 +736,56 @@ class ChatStreamAccumulator {
         retryable: error['retryable'] == true,
       );
     }
+    // Correlate measurements only. A routed model or tool can use a
+    // different identifier; its answer, receipt and errors still matter.
+    var matches = true;
     for (final key in const ['id', 'model']) {
-      if (chunk[key] != null) completion[key] ??= chunk[key];
+      final value = chunk[key];
+      if (value is! String || value.isEmpty) continue;
+      if (completion[key] != null && completion[key] != value) matches = false;
+    }
+    if (matches) {
+      for (final key in const ['id', 'model']) {
+        final value = chunk[key];
+        if (value is String && value.isNotEmpty) completion[key] ??= value;
+      }
+      if (syntheticUsage(chunk)) {
+        completion['sonder'] = {'token_counts_from_backend': false};
+        completion.remove('usage');
+        completion.remove('output_usage_incomplete');
+      }
+    }
+    final measured = matches && !syntheticUsage(completion);
+    final sample = chunk['sonder_telemetry'];
+    if (measured && sample is Map && finishReason.isEmpty) {
+      final seq = metricCount(sample['seq']);
+      if (seq != null && seq > _sequence) {
+        final stats = TurnStats.fromTelemetry(sample);
+        if (stats.hasMeasurements) {
+          lastTelemetry = ChatStreamTelemetry(stats, sequence: seq);
+          _sequence = seq;
+        }
+      }
+    }
+    final usage = chunk['usage'];
+    if (measured && usage is Map) _usage(usage);
+    final receipt = chunk['sonder_receipt'];
+    if (receipt is Map) {
+      final sample = receipt['telemetry'];
+      final seq = sample is Map ? metricCount(sample['seq']) : null;
+      final usable = measured && seq != null && seq > 0 && seq >= _sequence;
+      if (usable) _sequence = seq;
+      completion['sonder_receipt'] = usable ? receipt :
+          (Map<String, dynamic>.from(receipt)
+              ..remove('telemetry')
+              ..removeWhere((key, _) =>
+                  !matches && (key == 'live_stream' ||
+                      key == 'usage_estimated' || key == 'output_usage_incomplete')));
     }
     for (final key in const [
-      'sonder_receipt',
       'sonder_activity',
       'sonder_elapsed_ms',
       'sonder_reasoning',
-      'usage',
     ]) {
       if (chunk[key] != null) completion[key] = chunk[key];
     }
@@ -783,6 +854,15 @@ class ChatStreamAccumulator {
             throw _tooLarge('an answer');
           }
           _text.write(fragment);
+          // A direct provider can stop reporting cumulative usage during
+          // generation. Do not promote a mid-answer count to a final one.
+          final current = completion['usage'];
+          if (fragment.isNotEmpty && current is Map &&
+              current['completion_tokens'] != null &&
+              (!measured || usage is! Map ||
+                  metricCount(usage['completion_tokens']) != current['completion_tokens'])) {
+            completion['output_usage_incomplete'] = true;
+          }
         }
       }
       final finish = choice['finish_reason'];
@@ -793,6 +873,11 @@ class ChatStreamAccumulator {
 
   ChatReply reply({Map<String, String> headers = const {}}) {
     final effectiveCompletion = Map<String, dynamic>.of(completion);
+    if (effectiveCompletion['output_usage_incomplete'] == true) {
+      effectiveCompletion['usage'] = Map.of(completion['usage'] as Map)
+        ..remove('completion_tokens')
+        ..remove('total_tokens');
+    }
     final existingReasoning =
         effectiveCompletion['sonder_reasoning']?.toString().trim() ?? '';
     if (existingReasoning.isEmpty && _reasoning.isNotEmpty) {
@@ -801,6 +886,7 @@ class ChatStreamAccumulator {
     return chatReplyFrom(
       content: text,
       completion: effectiveCompletion,
+      streamed: true,
       headers: headers,
       finishReason: finishReason,
     );
@@ -1011,6 +1097,8 @@ Stream<ChatStreamEvent> openChatStream(
       if (decoded is! Map) return;
       try {
         final fragment = acc.apply(Map<String, dynamic>.from(decoded));
+        final telemetry = acc.lastTelemetry;
+        if (telemetry != null) controller.add(telemetry);
         final reasoningFragment = acc.lastReasoningFragment;
         if (reasoningFragment.isNotEmpty) {
           controller

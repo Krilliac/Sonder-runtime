@@ -6,6 +6,7 @@ import '../theme.dart';
 import '../ui/status_line.dart';
 import '../ui/status_vocab.dart';
 import '../workspace_ui.dart' show ReadingWidth;
+import 'context_sheet.dart';
 import 'live_line.dart' show monoCellWidth;
 
 /// Build the REPL status state from what chat knows.
@@ -41,6 +42,7 @@ StatusState statusStateFor({
 /// so a status poll rebuilds this row and nothing else.
 class ChatStatusStrip extends StatelessWidget {
   final ValueListenable<SystemInfo?> info;
+  final ValueListenable<ContextReading?>? reading;
   final PermissionMode? mode;
   final String model;
   final String tier;
@@ -49,6 +51,7 @@ class ChatStatusStrip extends StatelessWidget {
   const ChatStatusStrip({
     super.key,
     required this.info,
+    this.reading,
     required this.mode,
     required this.model,
     required this.tier,
@@ -58,11 +61,13 @@ class ChatStatusStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
-    return ValueListenableBuilder<SystemInfo?>(
-      valueListenable: info,
-      builder: (context, value, _) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([info, reading]),
+      builder: (context, _) {
+        final usage = reading?.value;
+        final value = info.value;
         final state = statusStateFor(
-            info: value,
+            info: usage == null ? value : value?.withContext(usage.health),
             mode: mode,
             model: model,
             tier: tier,

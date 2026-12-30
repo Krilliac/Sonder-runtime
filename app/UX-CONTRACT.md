@@ -29,6 +29,8 @@ Canonical appearance: DESIGN.md, lib/theme.dart and the component kit (lib/ui/ki
   - With a mouse it shows on the newest answer, on hover and on keyboard focus, and it stays while its panel is open.
   - On touch platforms it is always shown.
   - It is never removed from the accessibility tree, and a phone folds every detail into one 48dp disclosure.
+- **Statistics** separates prompt processing, generation, elapsed time and reported tool durations. The app labels local estimates with **Est.** and measures **First text** at the client. A progress bar requires provider progress. Per-reply statistics stay in local history and never become prompt content.
+- **The context ring** follows the current conversation. Its breakdown identifies the source of the count and refreshes while the sheet stays open. Changing server, project or model keeps past message statistics attached to their own replies.
 - **The composer keeps every control inside its frame:** the + menu, the permission mode chip, the model picker, the context ring and Send/Stop. Enter sends and Shift+Enter adds a line; the field grows to eight lines and then scrolls.
 - **The + menu** ("More actions") offers Browse commands, Set project and Server conversations. Each opens exactly what its older entry point opens (the slash palette's browser, the header's project control, the toolbar's App control).
 - **The project dialog** saves from its Save button or Enter and discards on Cancel.

@@ -10,6 +10,7 @@ import 'app_control.dart';
 import 'app_control_screen.dart';
 import 'chat/composer.dart';
 import 'chat/connection.dart';
+import 'chat/context_sheet.dart';
 import 'chat/controller.dart';
 import 'chat/empty_state.dart';
 import 'chat/permission_mode.dart';
@@ -102,6 +103,22 @@ class _ChatScreenState extends State<ChatScreen>
   /// Whether a reply is streaming, for surfaces that outlive a rebuild of
   /// this page (the context sheet).
   final _replyStreaming = ValueNotifier<bool>(false);
+  final _contextReading = ValueNotifier<ContextReading?>(null);
+
+  // Only the active thread and route can contribute a request count. Polls
+  // and stream samples update the gauge without rebuilding the transcript.
+  void _refreshContext() {
+    final health = _chat.status.value?.context;
+    if (health == null || _chat.loadingThreads) {
+      _contextReading.value = null;
+      return;
+    }
+    _contextReading.value = ContextReading(
+      health,
+      _chat.contextStats,
+      live: _chat.turnThreadId == _chat.currentThreadId,
+    );
+  }
 
   List<SonderCommand> _paletteMatches = const [];
   int _paletteSelected = 0;
@@ -128,7 +145,10 @@ class _ChatScreenState extends State<ChatScreen>
     _session.page = this;
     _appControl.addListener(_controlChanged);
     _chat.addListener(_chatChanged);
+    _chat.status.addListener(_refreshContext);
+    _chat.live.addListener(_refreshContext);
     _session.start();
+    _refreshContext();
     _replyStreaming.value = _chat.sending;
     _updateReturnedWorkRuns();
     _input.addListener(_updatePalette);
@@ -151,6 +171,9 @@ class _ChatScreenState extends State<ChatScreen>
   void dispose() {
     _appControl.removeListener(_controlChanged);
     _chat.removeListener(_chatChanged);
+    _chat.status.removeListener(_refreshContext);
+    _chat.live.removeListener(_refreshContext);
+    _contextReading.dispose();
     if (identical(_session.page, this)) _session.page = null;
     if (_ownsSession) {
       WidgetsBinding.instance.removeObserver(this);
@@ -181,6 +204,7 @@ class _ChatScreenState extends State<ChatScreen>
   /// Follow a growing transcript, but only while the reader is at the end;
   /// a different conversation opens at its end.
   void _chatChanged() {
+    _refreshContext();
     final entries = _chat.entries;
     final threadId = _chat.currentThreadId;
     if (threadId != _seenThreadId) {
@@ -1161,11 +1185,12 @@ class _ChatScreenState extends State<ChatScreen>
                 onExecutionModeChanged: (mode) =>
                     unawaited(_applyExecutionMode(mode)),
                 executionModeAgentAllowed: _chat.agentModeAllowed,
-                status: _chat.status,
+                reading: _contextReading,
                 onSubmitCommand: _submit,
               ),
               ChatStatusStrip(
                 info: _chat.status,
+                reading: _contextReading,
                 mode: _chat.permissionMode,
                 model: _chat.model,
                 tier: _chat.lastTier,

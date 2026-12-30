@@ -711,6 +711,46 @@ class SonderTokens extends ThemeExtension<SonderTokens> {
         ),
       ];
 
+  /// The chat surfaces sit over a still canvas. A translucent wash and a
+  /// bright upper edge give them depth without blurring every scrolling row.
+  BoxDecoration chatSurface({
+    required double radius,
+    bool focused = false,
+    bool userTurn = false,
+  }) {
+    final base = userTurn ? bubble : panel;
+    final top = Color.alphaBlend(
+        accent.withValues(alpha: userTurn ? 0.08 : 0.035), base);
+    return BoxDecoration(
+      color: base,
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [
+          top.withValues(alpha: 0.96),
+          base.withValues(alpha: userTurn ? 0.90 : 0.86),
+        ],
+      ),
+      borderRadius: BorderRadius.circular(radius),
+      border: userTurn
+          ? null
+          : Border.all(
+              color: focused ? accentText : hairline,
+            ),
+      boxShadow: [
+        if (focused) BoxShadow(color: accentDim, spreadRadius: 3),
+        if (!userTurn)
+          ...lift
+        else
+          BoxShadow(
+            color: shadow.withValues(alpha: shadow.a * 0.22),
+            blurRadius: 4,
+            offset: const Offset(0, 2),
+          ),
+      ],
+    );
+  }
+
   /// A monospace style for figures, paths and code, with tabular numerals.
   TextStyle mono(
     double size, {

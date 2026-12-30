@@ -23,6 +23,7 @@ import 'route_overflow_chip.dart';
 import 'streaming_error_banner.dart';
 import 'streaming_reasoning_panel.dart';
 import 'tool_run_card.dart';
+import 'turn_statistics.dart';
 import 'work_run_card.dart';
 
 /// Counters for performance tests (P2-17). Debug-only bookkeeping.
@@ -800,10 +801,8 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
                 key: const Key('user-turn-surface'),
                 padding: const EdgeInsets.symmetric(
                     horizontal: SonderSpace.lg, vertical: SonderSpace.sm),
-                decoration: BoxDecoration(
-                  color: tokens.bubble,
-                  borderRadius: BorderRadius.circular(SonderRadius.bubble),
-                ),
+                decoration: tokens.chatSurface(
+                    radius: SonderRadius.bubble, userTurn: true),
                 child: message.content.contains('data:image/')
                     ? ConversationContent(content: message.content)
                     : SelectableText(message.content,
@@ -941,6 +940,8 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
     final message = entry.message;
     final m = message.responseMetadata;
     final footer = footerStateFor(entry, parsed);
+    final stats = m?.cache == 'hit' ? null : message.stats;
+    final aggregate = (m?.modelCalls ?? 0) > 1;
     final showActions = message.content.isNotEmpty;
     // What Sonder did before it answered: shown above the answer, folded.
     final work = <_Detail>[
@@ -969,7 +970,14 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
     ];
     // The receipt of the response: shown with the actions underneath.
     final receipt = <_Detail>[
-      if (m != null && m.diagnosticText.isNotEmpty)
+      if (stats != null)
+        _Detail(
+          id: 'details',
+          icon: Icons.speed_rounded,
+          label: 'Statistics',
+          child: TurnStatistics(stats, receipt: m?.diagnosticText ?? ''),
+        )
+      else if (m != null && m.diagnosticText.isNotEmpty)
         _Detail(
           id: 'details',
           icon: Icons.receipt_long_outlined,
@@ -1062,7 +1070,13 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
                     ),
                 ],
                 trailing: [
-                  if (footer != null)
+                  if (stats != null && !aggregate)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: SonderSpace.sm),
+                      child: TurnSummary(stats),
+                    )
+                  else if (footer != null)
                     Padding(
                       padding: const EdgeInsets.symmetric(
                           horizontal: SonderSpace.sm),
