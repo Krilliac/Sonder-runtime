@@ -2321,6 +2321,7 @@ class LocalManager {
 
   static Future<BoundedProcessResult?> _runClientPython(
     List<String> args, {
+    required String workspaceRoot,
     required String workingDirectory,
     required Duration timeout,
   }) {
@@ -2330,6 +2331,14 @@ class LocalManager {
       args,
       isWindows: Platform.isWindows,
       environment: hostEnvironment,
+      forbiddenDirectories: [workspaceRoot, workingDirectory],
+      isMissingInterpreterResult: (res) =>
+          !res.timedOut &&
+          isWindowsStoreStubOutput(
+            exitCode: res.exitCode,
+            stderr: res.stderr,
+            stdout: res.stdout,
+          ),
       run: (invocation) => runBoundedProcess(
         invocation.executable,
         invocation.arguments,
@@ -2597,10 +2606,12 @@ class LocalManager {
               (args['language']?.toString() ?? 'python').trim().toLowerCase();
           final timeoutSec =
               (int.tryParse('${args['timeout'] ?? 15}') ?? 15).clamp(1, 60);
+          final root = _clientRoot(workspaceRoot);
           final cwd = _resolveClientPath('.', workspaceRoot, bypass: bypass);
           if (lang == 'python' || lang == 'py' || lang == 'python3') {
             final res = await _runClientPython(
               ['-c', code],
+              workspaceRoot: root,
               workingDirectory: cwd,
               timeout: Duration(seconds: timeoutSec),
             );
@@ -2673,6 +2684,7 @@ class LocalManager {
           );
           return _fromProcessResult(res);
         case 'test_run':
+          final root = _clientRoot(workspaceRoot);
           final cwd = _resolveClientPath(
               args['root'] ?? '.', workspaceRoot, bypass: bypass);
           final procArgs = ['-m', 'pytest', '-p', 'no:cacheprovider', '-q'];
@@ -2687,6 +2699,7 @@ class LocalManager {
           }
           final res = await _runClientPython(
             procArgs,
+            workspaceRoot: root,
             workingDirectory: cwd,
             timeout: const Duration(seconds: 120),
           );

@@ -254,3 +254,27 @@ def test_http_chat_route_binds_scoped_messages_and_state(monkeypatch):
         "code": "print('state')",
         "language": "python",
     }
+
+    # 3. history="client" strictly consults only sent messages (never state or legacy fallback).
+    legacy_state = types.SimpleNamespace(
+        last_run_source="print('legacy')",
+        last_response="print('legacy')",
+    )
+    serve_mod._state_or_legacy = lambda value: legacy_state if value is None else value
+    chat_routes.handle_chat_completions(
+        handler,
+        serve_mod,
+        {
+            "model": "sonder",
+            "history": "client",
+            "messages": [{"role": "user", "content": "/run"}],
+        },
+        {"role": "admin", "authorized": True, "account": None},
+        model_operation="chat.completions",
+        request_temperature=None,
+        facade=None,
+        record_early_chat_metric=lambda _k: None,
+        deps=deps,
+    )
+    assert len(broker.calls) == 2
+    assert "No runnable code" in payloads[-1][1]["choices"][0]["message"]["content"]

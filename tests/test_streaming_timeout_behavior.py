@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from sonder_runtime.adapters import gateway_generation
 from sonder_runtime.adapters import legacy_chat_bridge as legacy
 from sonder_runtime.adapters.inference import sonder_inference_gateway as si
 from sonder_runtime.adapters.inference import sse_stream
@@ -321,6 +322,19 @@ def test_unclassified_error_retains_original_wire_shape(runtime):
     for kind, value in [("timeout", None), ("timeout", "untrusted"), ("request", "idle")]:
         err = SimpleNamespace(kind=kind, timeout_kind=value)
         assert runtime.routes._model_timeout_fields(err) == {}
+
+
+def test_gateway_generate_text_forwards_timeout_kind(runtime):
+    def fail(_command, _context):
+        err = runtime.si.DeadlineExceeded("stream progress timeout fired")
+        err.timeout_kind = "progress"
+        raise err
+
+    app = SimpleNamespace(chat=SimpleNamespace(complete=fail))
+    with pytest.raises(runtime.legacy.ModelCallError) as raised:
+        gateway_generation.gateway_generate_text(lambda: app, "hello")
+    assert raised.value.kind == "timeout"
+    assert raised.value.timeout_kind == "progress"
 
 
 @pytest.mark.parametrize(("caller", "expected"), [(None, 600), (450, 450)])

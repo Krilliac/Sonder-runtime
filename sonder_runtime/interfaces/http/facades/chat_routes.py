@@ -56,7 +56,7 @@ from ..serve_policy import (
 from ..sse import KEEPALIVE_FRAME, SSEKeepAlive
 from ...orchestration_commands import reply_receipt_fields
 from .approvals import turn_refusal_receipt
-from .config_wiring import HTTPRequestError, LiveSessionCaptureFailure
+from .config_wiring import ConversationState, HTTPRequestError, LiveSessionCaptureFailure
 from .observatory_routes import is_legacy_error_reply
 from .saas_auth import meter_account_usage, rate_limit_account
 
@@ -894,7 +894,7 @@ def handle_chat_completions(
                                 chat_slash_messages(
                                     messages, history, serve_mod._history_from_messages,
                                 ),
-                                state=state,
+                                state=ConversationState() if history_source == "client" else state,
                             ),
                             extract_runnable=serve_mod.grounding.extract_runnable_code_block,
                         )

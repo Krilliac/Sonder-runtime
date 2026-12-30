@@ -61,5 +61,7 @@ def gateway_generate_text(application, prompt, tier="fast", system="", temperatu
             "FORBIDDEN": "configuration",
             "INVALID_INPUT": "configuration",
         }.get(getattr(exc, "code", ""), "request")
-        raise ModelCallError(kind, str(exc)) from exc
+        raise ModelCallError(
+            kind, str(exc), timeout_kind=getattr(exc, "timeout_kind", None),
+        ) from exc
     return result.response_text
