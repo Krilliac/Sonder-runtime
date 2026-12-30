@@ -36,6 +36,7 @@ from sonder_runtime.domain.client_tools import (
     TOOL_BACKEND_CLIENT,
     client_tool_risk,
     client_tools_payload,
+    complete_client_run_plan,
     resolve_client_slash_command,
 )
 from sonder_runtime.interfaces.http.client_tools import DEFAULT_NON_STREAM_HANDOFF_TTL_SECONDS
@@ -927,8 +928,24 @@ def run_client_slash_turn(
     slash_handoffs: list[dict[str, Any]],
     write_sse_comment_fn: Callable[[], None] | None = None,
     wait_timeout_seconds: float | None = None,
+    prompt: str | None = None,
+    run_sources: Callable[[], Iterable[str]] | None = None,
+    extract_runnable: Callable[[str], Mapping[str, Any] | None] | None = None,
 ) -> tuple[str, str | None]:
     """Execute one client-delegatable slash command via ``ClientToolBroker``."""
+    if plan.tool == "run_code" and prompt is not None:
+        if extract_runnable is None:
+            return "Client code extraction is unavailable.", None
+
+        def sources() -> Iterable[str]:
+            if run_sources is not None:
+                yield from run_sources()
+
+        plan, error = complete_client_run_plan(
+            plan, prompt, sources=sources(), extract=extract_runnable,
+        )
+        if error:
+            return error, None
     call = broker.create_call(
         principal=principal,
         session=session,

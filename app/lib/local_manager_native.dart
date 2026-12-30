@@ -4,12 +4,16 @@ import 'dart:io';
 import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import 'client_python.dart';
 import 'context_defaults.dart';
 import 'launcher_health.dart';
 
 import 'local_manager_models.dart';
 
 class LocalManager {
+  static const _pythonUnavailableMessage =
+      'Python 3 was not found. Install Python 3, make python or py available, '
+      'or set SONDER_PYTHON_EXECUTABLE to the full path of python.exe.';
   static const _serverLogName = 'sonder_serve.log';
   static const _logTailBytes = 64 * 1024;
   static const _managedOutputLineLimit = 60;
@@ -2315,6 +2319,38 @@ class LocalManager {
   }) async =>
       canRunLocalTools;
 
+  static Future<BoundedProcessResult?> _runClientPython(
+    List<String> args, {
+    required String workspaceRoot,
+    required String workingDirectory,
+    required Duration timeout,
+  }) {
+    final hostEnvironment = Platform.environment;
+    final childEnvironment = clientProcessEnvironment(hostEnvironment);
+    return runPythonWithFallback<BoundedProcessResult>(
+      args,
+      isWindows: Platform.isWindows,
+      environment: hostEnvironment,
+      forbiddenDirectories: [workspaceRoot, workingDirectory],
+      isMissingInterpreterResult: (res) =>
+          !res.timedOut &&
+          isWindowsStoreStubOutput(
+            exitCode: res.exitCode,
+            stderr: res.stderr,
+            stdout: res.stdout,
+          ),
+      run: (invocation) => runBoundedProcess(
+        invocation.executable,
+        invocation.arguments,
+        workingDirectory: workingDirectory,
+        environment: childEnvironment,
+        includeParentEnvironment: false,
+        timeout: timeout,
+        maxOutputChars: _maxClientProcessOutputChars,
+      ),
+    );
+  }
+
   /// Execute one `execution_target="client"` tool natively on the desktop PC.
   static Future<ClientToolExecResult> executeClientTool({
     required String callId,
@@ -2570,14 +2606,24 @@ class LocalManager {
               (args['language']?.toString() ?? 'python').trim().toLowerCase();
           final timeoutSec =
               (int.tryParse('${args['timeout'] ?? 15}') ?? 15).clamp(1, 60);
+          final root = _clientRoot(workspaceRoot);
           final cwd = _resolveClientPath('.', workspaceRoot, bypass: bypass);
+          if (lang == 'python' || lang == 'py' || lang == 'python3') {
+            final res = await _runClientPython(
+              ['-c', code],
+              workspaceRoot: root,
+              workingDirectory: cwd,
+              timeout: Duration(seconds: timeoutSec),
+            );
+            return res == null
+                ? const ClientToolExecResult(
+                    ok: false, error: _pythonUnavailableMessage)
+                : _fromProcessResult(res);
+          }
           late final String exe;
           late final List<String> procArgs;
           Directory? tempScriptDir;
-          if (lang == 'python' || lang == 'py') {
-            exe = Platform.isWindows ? 'python' : 'python3';
-            procArgs = ['-c', code];
-          } else if (lang == 'js' || lang == 'javascript' || lang == 'node') {
+          if (lang == 'js' || lang == 'javascript' || lang == 'node') {
             exe = 'node';
             procArgs = ['-e', code];
           } else if (lang == 'powershell' || lang == 'ps1') {
@@ -2638,6 +2684,7 @@ class LocalManager {
           );
           return _fromProcessResult(res);
         case 'test_run':
+          final root = _clientRoot(workspaceRoot);
           final cwd = _resolveClientPath(
               args['root'] ?? '.', workspaceRoot, bypass: bypass);
           final procArgs = ['-m', 'pytest', '-p', 'no:cacheprovider', '-q'];
@@ -2650,16 +2697,16 @@ class LocalManager {
           if (pat.isNotEmpty) {
             procArgs.addAll(['-k', pat]);
           }
-          final res = await runBoundedProcess(
-            Platform.isWindows ? 'python' : 'python3',
+          final res = await _runClientPython(
             procArgs,
+            workspaceRoot: root,
             workingDirectory: cwd,
-            environment: clientProcessEnvironment(Platform.environment),
-            includeParentEnvironment: false,
             timeout: const Duration(seconds: 120),
-            maxOutputChars: _maxClientProcessOutputChars,
           );
-          return _fromProcessResult(res);
+          return res == null
+              ? const ClientToolExecResult(
+                  ok: false, error: _pythonUnavailableMessage)
+              : _fromProcessResult(res);
         case 'git_status':
         case 'git_diff':
         case 'git_log':

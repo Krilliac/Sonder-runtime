@@ -2550,6 +2550,7 @@ class OpenAICompatibleGateway:
             )
             # The text names the limit and the elapsed numbers; it carries no URL.
             failure = DeadlineExceeded(str(exc))
+            failure.timeout_kind = exc.kind
         except (socket.timeout, TimeoutError):
             logger.warning(
                 f"OpenAI-compatible endpoint timed out: url={safe_url!r}, "

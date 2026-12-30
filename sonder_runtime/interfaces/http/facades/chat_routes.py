@@ -56,7 +56,7 @@ from ..serve_policy import (
 from ..sse import KEEPALIVE_FRAME, SSEKeepAlive
 from ...orchestration_commands import reply_receipt_fields
 from .approvals import turn_refusal_receipt
-from .config_wiring import HTTPRequestError, LiveSessionCaptureFailure
+from .config_wiring import ConversationState, HTTPRequestError, LiveSessionCaptureFailure
 from .observatory_routes import is_legacy_error_reply
 from .saas_auth import meter_account_usage, rate_limit_account
 
@@ -195,6 +195,16 @@ def _run_observed_fanout(
             {**base_fields, "elapsed_ms": elapsed_ms, "status": "ok"},
         )
     return result
+
+
+def _model_timeout_fields(error: Any) -> dict[str, str]:
+    """Keep transport metadata bounded and independent of provider error text."""
+    kind = getattr(error, "timeout_kind", None)
+    if error.kind == "timeout" and kind in (
+        "total", "idle", "first_content", "progress", "socket", "empty_length_retry",
+    ):
+        return {"timeout_kind": kind}
+    return {}
 
 
 def handle_chat_completions(
@@ -879,6 +889,14 @@ def handle_chat_completions(
                             write_tool_chunk_fn=chat_write_tool_chunk,
                             slash_records=client_slash_records,
                             slash_handoffs=client_slash_handoffs,
+                            prompt=prompt,
+                            run_sources=lambda: serve_mod._run_sources_from_messages(
+                                chat_slash_messages(
+                                    messages, history, serve_mod._history_from_messages,
+                                ),
+                                state=ConversationState() if history_source == "client" else state,
+                            ),
+                            extract_runnable=serve_mod.grounding.extract_runnable_code_block,
                         )
                         if slash_iid:
                             response_iid = slash_iid
@@ -1472,8 +1490,10 @@ def handle_chat_completions(
         )
         return
     except model_call_error_cls as error:
+        timeout_fields = _model_timeout_fields(error)
         logger.error(
             f"model call error: kind={error.kind!r}, status={error.status}, "
+            f"timeout_kind={timeout_fields.get('timeout_kind')!r}, "
             f"detail={error.detail!r}, correlation={handler._correlation()!r}"
         )
         handler._telemetry_error_kind = error.kind
@@ -1509,10 +1529,11 @@ def handle_chat_completions(
             err_message = runtime._format_model_call_error(error)
         if handler._end_early_stream_with_error(
             err_message, error_type, "MODEL_CALL_%s" % err_status, model,
+            **timeout_fields,
         ):
             return
         handler._send_json_payload(
-            {"error": {"message": err_message, "type": error_type}},
+            {"error": {"message": err_message, "type": error_type, **timeout_fields}},
             status=err_status,
             headers=headers,
         )
@@ -1857,6 +1878,8 @@ def end_early_stream_with_error(
     error_type: str,
     code: str,
     model: str,
+    *,
+    timeout_kind: str | None = None,
 ) -> bool:
     """Deliver an error on an already-committed SSE response; else ``False``."""
     early = getattr(handler, "_early_stream", None)
@@ -1872,6 +1895,7 @@ def end_early_stream_with_error(
                 message=message,
                 error_type=error_type,
                 code=code,
+                **({"timeout_kind": timeout_kind} if timeout_kind else {}),
             )
     return True
 
@@ -1884,6 +1908,7 @@ def send_stream_terminal_error(
     message: str | None = None,
     error_type: str = "server_error",
     code: str = "STREAM_INTERRUPTED",
+    timeout_kind: str | None = None,
 ) -> bool:
     """Best-effort terminal SSE error after an already-started stream."""
     payload = {
@@ -1894,6 +1919,7 @@ def send_stream_terminal_error(
             "message": message or "stream interrupted before completion",
             "type": error_type,
             "code": code,
+            **({"timeout_kind": timeout_kind} if timeout_kind else {}),
         },
     }
     try:

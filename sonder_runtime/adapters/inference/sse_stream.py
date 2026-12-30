@@ -27,8 +27,8 @@ disconnect and cancels the session, and :class:`Cancelled` is raised.  An
 error event or a stream that ends early is :class:`DependencyUnavailable`:
 the request executed, so it is never "unreachable" and never replayed.
 
-Two optional stall limits sit inside the total wall-clock budget (see
-:func:`stall_limits`; both are off unless a gateway sets them), so a slow
+Optional stall limits sit inside the total wall-clock budget (see
+:func:`stall_limits`; all are off unless a gateway sets them), so a slow
 model can be given a long total budget and still fail fast when the upstream
 stops talking:
 
@@ -37,9 +37,11 @@ stops talking:
   headers are in;
 * the **first-content** limit: no content, reasoning or tool-call delta yet,
   measured from the start of the request.  Empty keep-alive deltas
-  (``{"delta": {}}``, ``{"delta": {"role": ...}}``, comments) do not count.
+  (``{"delta": {}}``, ``{"delta": {"role": ...}}``, comments) do not count;
+* the **progress** limit: after the first such delta, the maximum gap
+  between model deltas. Keep-alives reset only the byte-idle clock.
 
-Either one raises :class:`StreamTimeout` (a ``TimeoutError``) whose text names
+Each raises :class:`StreamTimeout` (a ``TimeoutError``) whose text names
 the limit that fired and the elapsed numbers.
 
 Known limits: the idle clock resets per complete line received, so one line
@@ -86,8 +88,8 @@ _USAGE_COUNT_KEYS = frozenset({
 class StreamTimeout(TimeoutError):
     """A streamed exchange ran out of time; the text says which limit fired.
 
-    ``kind`` is ``"total"`` (the outer wall-clock budget), ``"idle"`` or
-    ``"first_content"``.  Gateways map it to ``DeadlineExceeded`` keeping the
+    ``kind`` is ``"total"`` (the outer wall-clock budget), ``"idle"``,
+    ``"progress"``, ``"first_content"`` or ``"socket"``. Gateways keep the
     text (it carries no URL, header or credential).
     """
 
@@ -104,9 +106,11 @@ class StallLimits:
     first_content: float = 0.0
     idle_setting: str = "the stream idle timeout"
     first_content_setting: str = "the stream first-content timeout"
+    progress: float = 0.0
+    progress_setting: str = "the stream progress timeout"
 
     def __post_init__(self) -> None:
-        for name in ("idle", "first_content"):
+        for name in ("idle", "first_content", "progress"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not (
                 0.0 <= float(value) <= MAX_STALL_SECONDS
@@ -115,7 +119,7 @@ class StallLimits:
 
     @property
     def active(self) -> bool:
-        return self.idle > 0 or self.first_content > 0
+        return self.idle > 0 or self.first_content > 0 or self.progress > 0
 
 
 _LIMITS: ContextVar[StallLimits | None] = ContextVar("sonder_stream_stall_limits", default=None)
@@ -126,6 +130,7 @@ def stall_limits(
     idle: float, first_content: float, *,
     idle_setting: str = "the stream idle timeout",
     first_content_setting: str = "the stream first-content timeout",
+    progress: float = 0.0, progress_setting: str = "the stream progress timeout",
 ) -> Iterator[StallLimits]:
     """Apply stall limits to streamed exchanges made in this context.
 
@@ -133,7 +138,8 @@ def stall_limits(
     ``(url, payload, headers, timeout)`` transport seam keeps its shape.
     Scopes nest and always restore.
     """
-    limits = StallLimits(idle, first_content, idle_setting, first_content_setting)
+    limits = StallLimits(idle, first_content, idle_setting, first_content_setting,
+                         progress, progress_setting)
     token = _LIMITS.set(limits)
     try:
         yield limits
@@ -422,24 +428,40 @@ class _StallWatch:
         self._started = started
         self._label = label
         self._last_bytes: float | None = None  # armed once the headers are in
-        self._content = False
+        self._last_content: float | None = None
+        self._json_body = False
         self._stop = threading.Event()
-        smallest = min(v for v in (limits.idle, limits.first_content) if v > 0)
+        smallest = min(v for v in (limits.idle, limits.first_content, limits.progress) if v > 0)
         self._poll = max(0.005, min(STALL_POLL_SECONDS, smallest / 4.0))
         self._thread = Thread(target=self._run, name="sonder-stream-stall", daemon=True)
         self._thread.start()
 
     def arm_idle(self) -> None:
-        self._last_bytes = time.monotonic()
+        self.touch()
 
     def touch(self) -> None:
-        self._last_bytes = time.monotonic()
+        now = time.monotonic()
+        # A late line may race the polling thread. Check before resetting
+        # either clock so the line cannot erase an already expired limit.
+        self.check(now)
+        self._last_bytes = now
 
     def content(self) -> None:
-        self._content = True
+        self._last_content = time.monotonic()
+
+    def json_body(self) -> None:
+        # A single JSON response has no model deltas to renew its budget.
+        self._json_body = True
+
+    def check(self, now: float) -> None:
+        error = self.fired or self._check(now)
+        if error is not None:
+            raise error
 
     def _run(self) -> None:
         while not self._stop.wait(self._poll):
+            if getattr(self._budget, "expired", False):
+                return
             error = self._check(time.monotonic())
             if error is not None:
                 self.fired = error
@@ -450,20 +472,32 @@ class _StallWatch:
         limits = self._limits
         elapsed = now - self._started
         last = self._last_bytes
+        content = self._last_content
         if limits.idle > 0 and last is not None and now - last > limits.idle:
             return StreamTimeout("idle", (
                 "%s stream idle timeout fired: no bytes for %.1fs (limit %.1fs, %s); "
                 "%.1fs since the request started, %s"
             ) % (self._label, now - last, limits.idle, limits.idle_setting, elapsed,
-                 "first content already received" if self._content
+                 "first content already received" if content is not None
                  else "no content received yet"))
-        if limits.first_content > 0 and not self._content and elapsed > limits.first_content:
+        if self._json_body:
+            if limits.progress > 0 and elapsed > limits.progress:
+                return StreamTimeout("total", (
+                    "%s non-streaming JSON fallback exceeded its %.1fs budget (%s)"
+                ) % (self._label, limits.progress, limits.progress_setting))
+            return None
+        if limits.first_content > 0 and content is None and elapsed > limits.first_content:
             return StreamTimeout("first_content", (
-                "%s stream first-content timeout fired: no content or reasoning delta "
+                "%s stream first-content timeout fired: no content, reasoning or tool-call delta "
                 "after %.1fs (limit %.1fs, %s); bytes %s"
             ) % (self._label, elapsed, limits.first_content, limits.first_content_setting,
                  "were still arriving (keep-alives only)" if last is not None
                  else "had not started (no response headers)"))
+        if limits.progress > 0 and content is not None and now - content > limits.progress:
+            return StreamTimeout("progress", (
+                "%s stream progress timeout fired: no model delta for %.1fs "
+                "(limit %.1fs, %s), %.1fs since the request started"
+            ) % (self._label, now - content, limits.progress, limits.progress_setting, elapsed))
         return None
 
     def stop(self) -> None:
@@ -609,14 +643,8 @@ class _Aggregate:
             raw_tool_calls = delta.get("tool_calls")
             if isinstance(raw_tool_calls, list) and raw_tool_calls:
                 tool_call_deltas = raw_tool_calls
-        if self._progress is not None and isinstance(delta, dict):
-            counted = 0
-            for key in ("content", "reasoning_content", "reasoning"):
-                value = delta.get(key)
-                if isinstance(value, str):
-                    counted += len(value)
-            if counted or delta.get("tool_calls"):
-                self._progress.content()
+        if self._progress is not None and (reasoning_piece or (isinstance(piece, str) and piece)):
+            self._progress.content()
         if reasoning_piece is not None:
             self.reasoning_parts.append(reasoning_piece)
             if self._live is not None:
@@ -639,6 +667,13 @@ class _Aggregate:
                 if isinstance(item.get("type"), str) and item["type"]:
                     entry["type"] = item["type"]
                 fn = item.get("function")
+                if self._progress is not None and (
+                    (isinstance(item.get("id"), str) and item["id"])
+                    or (isinstance(fn, dict) and any(
+                        isinstance(fn.get(key), str) and fn[key] for key in ("name", "arguments")
+                    ))
+                ):
+                    self._progress.content()
                 if isinstance(fn, dict):
                     dst_fn = entry["function"]
                     if isinstance(dst_fn, dict):
@@ -698,7 +733,7 @@ class _Aggregate:
 
 def consume_event_stream(
     stream, live, *, limit: int, error_fields, progress=None,
-    label: str = "sonder-inference",
+    label: str = "sonder-inference", deadline: float | None = None,
 ) -> dict:
     """Read an SSE body from ``stream`` into one aggregated completion.
 
@@ -708,6 +743,7 @@ def consume_event_stream(
     or oversized stream, or a stream that ends before ``[DONE]``.  ``progress``
     (optional, ``touch()`` / ``content()``) is told about every read and
     every content-bearing delta so a stall watch can time the stream.
+    The monotonic deadline also covers lines already buffered at shutdown.
     """
     aggregate = _Aggregate(live, progress, label)
     data_lines: list[str] = []
@@ -720,6 +756,8 @@ def consume_event_stream(
             break
         if _live_cancelled(live):
             raise Cancelled("the streaming client disconnected; generation cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("stream total deadline reached")
         if progress is not None:
             progress.touch()
         total += len(raw)
@@ -805,21 +843,21 @@ def post_streaming(
                     url, int(exc.code), "HTTP %d" % int(exc.code),
                     dict(exc.headers or {}), io.BytesIO(body),
                 ) from None
-            if stall is not None:
-                stall.arm_idle()
             with response:
                 if watch.cancelled or _live_cancelled(live):
                     watch.trip()
                     raise Cancelled("the streaming client disconnected; generation cancelled")
                 if getattr(budget, "aborted", False):
                     raise Cancelled("the operation was cancelled; generation stopped")
+                if stall is not None:
+                    stall.arm_idle()
                 content_type = str(response.headers.get("Content-Type", "")).lower()
                 if "text/event-stream" not in content_type:
                     # A server that answered with one JSON document: the
                     # non-streaming contract, nothing to forward.  Content
-                    # cannot arrive early, so only the idle limit applies.
+                    # cannot arrive early. Keep the ordinary call ceiling.
                     if stall is not None:
-                        stall.content()
+                        stall.json_body()
                     body = gateway._read_bounded(response, gateway.RESPONSE_BODY_LIMIT)
                     if len(body) > gateway.RESPONSE_BODY_LIMIT:
                         raise DependencyUnavailable(
@@ -832,16 +870,24 @@ def post_streaming(
                             "%s returned a non-JSON response" % label
                         ) from exc
                     _report_live_usage(live, document)
-                    return document
-                return consume_event_stream(
-                    response, live, limit=gateway.RESPONSE_BODY_LIMIT,
-                    error_fields=gateway._error_document_fields,
-                    progress=stall, label=label,
-                )
+                else:
+                    document = consume_event_stream(
+                        response, live, limit=gateway.RESPONSE_BODY_LIMIT,
+                        error_fields=gateway._error_document_fields,
+                        progress=stall, label=label, deadline=started + budget_seconds,
+                    )
+                # A shutdown may race a response buffered by http.client.
+                if watch.cancelled or _live_cancelled(live) or getattr(budget, "aborted", False):
+                    raise Cancelled("the streaming operation was cancelled")
+                if stall is not None:
+                    stall.check(time.monotonic())
+                if budget.expired or time.monotonic() - started >= budget_seconds:
+                    raise TimeoutError()
+                return document
         except urllib.error.HTTPError:
             raise
         except Exception as exc:
-            if watch.cancelled or isinstance(exc, Cancelled) or _live_cancelled(live):
+            if watch.cancelled or _live_cancelled(live):
                 watch.trip()
                 raise Cancelled(
                     "the streaming client disconnected; generation cancelled"
@@ -850,16 +896,30 @@ def post_streaming(
                 # The operation's cancellation token closed the exchange.
                 _close_budget_sockets(budget)
                 raise Cancelled("the operation was cancelled; generation stopped") from exc
+            if isinstance(exc, Cancelled):
+                watch.trip()
+                raise
             if stall is not None and stall.fired is not None:
                 _close_budget_sockets(budget)
+                if stall.fired is exc:
+                    raise
                 raise stall.fired from exc
-            if budget.expired:
+            if budget.expired or time.monotonic() - started >= budget_seconds:
                 _close_budget_sockets(budget)
                 raise StreamTimeout("total", (
                     "%s exchange exceeded its %.1fs budget (total timeout fired after %.1fs)"
                     % (label, budget_seconds, time.monotonic() - started)
                 )) from exc
             _close_budget_sockets(budget)
+            if isinstance(exc, StreamTimeout):
+                raise
+            if isinstance(exc, TimeoutError) or (
+                isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+            ):
+                raise StreamTimeout("socket", (
+                    "%s stream socket timeout after %.1fs (total budget %.1fs)"
+                    % (label, time.monotonic() - started, budget_seconds)
+                )) from exc
             if isinstance(exc, http.client.HTTPException):
                 raise DependencyUnavailable(
                     "%s sent a malformed HTTP response (%s)" % (label, type(exc).__name__)

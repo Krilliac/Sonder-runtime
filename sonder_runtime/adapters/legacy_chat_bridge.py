@@ -957,6 +957,7 @@ def chat_request(
         error = ModelCallError(
             failure.kind, failure.detail, status=failure.status,
             transient=failure.transient, attempts=1, cloud=False,
+            timeout_kind=getattr(exc, "timeout_kind", None),
         )
         error.provider = rung.provider
         error.provider_display_url = _provider_display_url(gateway, rung.provider)

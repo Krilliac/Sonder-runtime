@@ -35,8 +35,10 @@ class ModelCallError(urllib.error.URLError):
         served_origin: str | None = None,
         worker_id: str | None = None,
         pool_refusal: str | None = None,
+        timeout_kind: str | None = None,
     ) -> None:
         self.kind = str(kind or "unknown")
+        self.timeout_kind = timeout_kind
         self.detail = str(detail or self.kind)[:800]
         self.transient = bool(transient)
         self.status = int(status) if status is not None else None
@@ -75,6 +77,7 @@ class ModelCallError(urllib.error.URLError):
             attempts=attempts, cloud=cloud, retry_after_seconds=self.retry_after_seconds,
             served_origin=self.served_origin, worker_id=self.worker_id,
             pool_refusal=self.pool_refusal,
+            timeout_kind=self.timeout_kind,
         )
 
 

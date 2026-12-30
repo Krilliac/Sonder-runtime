@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -266,10 +267,11 @@ _SLASH_ALIASES: dict[str, str] = {
 }
 
 _RUN_CODE_LANGUAGES: frozenset[str] = frozenset({
-    "python", "py", "js", "javascript", "node", "powershell", "ps1", "bash", "sh",
+    "python", "py", "python3", "js", "javascript", "node", "powershell", "ps1", "bash", "sh",
 })
 _LANG_CANONICAL: dict[str, str] = {
     "py": "python",
+    "python3": "python",
     "javascript": "js",
     "node": "js",
     "ps1": "powershell",
@@ -313,6 +315,71 @@ class ClientSlashPlan:
     tool: str
     args: dict[str, Any]
     risk: str
+
+
+def complete_client_run_plan(
+    plan: ClientSlashPlan,
+    prompt: object,
+    *,
+    sources: Iterable[str],
+    extract: Callable[[str], Mapping[str, Any] | None],
+) -> tuple[ClientSlashPlan, str | None]:
+    """Bind client run arguments before approval or broker creation.
+
+    The caller owns the newest-first, conversation-scoped assistant sources.
+    This pure helper creates a new plan when binding code; it never mutates
+    the early routing plan or executes/imports generated code.
+    """
+    if plan.tool != "run_code":
+        return plan, None
+    text = str(prompt or "").strip()
+    parts = text.split(None, 1)
+    head = parts[0].split("@", 1)[0].lower() if parts else ""
+    # Preserve fence indentation after a command-line newline. The early
+    # resolver's whitespace split is only for routing and cannot retain it.
+    raw_arg = re.sub(r"^\S+[ \t]*(?:\r?\n)?", "", text, count=1)
+    # Ignore blank lines before a fence without consuming its indentation or
+    # skipping any prose that precedes it.
+    fenced_arg = re.sub(r"^(?:[ \t]*\r?\n)+", "", raw_arg)
+    arg = raw_arg.strip()
+    timeout = None
+    previous = not arg
+    if head == "/run" and re.fullmatch(r"[+-]?[0-9]+", arg):
+        # Match the native runner's supported bound before approval binds args.
+        if len(arg.lstrip("+-")) > 18:
+            return plan, "Invalid timeout; use /run with seconds from 1 to 60."
+        timeout = max(1, min(int(arg), 60))
+        previous = True
+
+    block = None
+    if previous:
+        for source in sources:
+            block = extract(source)
+            if block is not None:
+                break
+        if block is None:
+            return plan, (
+                "No runnable code was found in the previous assistant responses. "
+                "Ask for a fenced code block or a complete Python program first."
+            )
+    elif re.match(r"^ {0,3}(?:`{3,}|~{3,})", fenced_arg):
+        # Explicit fences use the same parser as previous-response execution.
+        block = extract(fenced_arg)
+        if block is None:
+            return plan, "No complete runnable code block was found in the command."
+
+    args = dict(plan.args)
+    if block is not None:
+        language = str(block.get("language") or "python").strip().lower()
+        language = _LANG_CANONICAL.get(language, language)
+        if language not in {"python", "js", "powershell", "bash"}:
+            return plan, f"Unsupported language on client: {language}"
+        args.update(code=str(block.get("code") or ""), language=language)
+        if timeout is not None:
+            args["timeout"] = timeout
+    if not str(args.get("code") or "").strip():
+        return plan, "Code is required; provide code or run a previous assistant code response."
+    return ClientSlashPlan(tool=plan.tool, args=args, risk=plan.risk), None
 
 
 def _parse_run_code_arg(arg: str) -> dict[str, Any]:
