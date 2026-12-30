@@ -154,13 +154,32 @@ class FanoutStepExecutor:
 
     def fail(self, request: StepRequest, reason: StepReason) -> StepState:
         """Record a failed step that never reached a model, with a closed reason."""
+        prior = request.state
+        if prior is not None and prior.run_id:
+            # _ready_run can reopen failures. Only an explicit retry of the
+            # prior segment's attempt may do that, never a restart replay.
+            current = self._state(prior.run_id)
+            if current.status is StepStatus.ANSWERED:
+                return current
+            if current.status is StepStatus.FAILED and not (
+                request.job.settings.retry_failed and prior.status is StepStatus.FAILED
+                and current.attempts == prior.attempts
+                and current.finished_ts is not None and request.job.segment_start_ts is not None
+                and current.finished_ts < request.job.segment_start_ts
+            ):
+                return current
         run_id = self._ready_run(request, "", "")
         owner = self._runtime._fanout_worker_id()
-        fanout_store.claim_run(run_id, owner, owner_pid=os.getpid())
+        if fanout_store.claim_run(run_id, owner, owner_pid=os.getpid()) is None:
+            return self._state(run_id)
         row = fanout_store.claim_next_result(run_id, owner, owner_pid=os.getpid())
         if row is not None:
-            fanout_store.record_result(
+            recorded = fanout_store.record_result(
                 run_id, row["model"], owner, "failed", error=reason.value, elapsed_ms=0,
                 failure_class="configuration",
             )
+            # Only the winner of the store's running -> failed update emits.
+            # Never pass the sealed row or request as event metadata.
+            if recorded is not None and recorded["status"] == "failed":
+                fanout_execution.emit_fanout_result(run_id, {}, status="failed", error_code=reason.value)
         return self._state(run_id)

@@ -52,9 +52,19 @@ def backup_dir(isolated_home, isolated_default_runtime, tmp_path, capsys) -> Pat
     return Path(json.loads(capsys.readouterr().out)["path"])
 
 
+def _file_digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except PermissionError:
+        if path.suffix != ".lock":
+            raise
+        st = path.stat()
+        return f"win-byte-locked:{st.st_size}:{st.st_mtime_ns}"
+
+
 def _tree_digest(root: Path) -> dict[str, str]:
     return {
-        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        path.relative_to(root).as_posix(): _file_digest(path)
         for path in sorted(root.rglob("*")) if path.is_file()
     }
 
@@ -171,3 +181,14 @@ def test_a_symlinked_workspace_is_refused(backup_dir, tmp_path, capsys):
     assert rc == 2
     assert payload["error"] == "workspace_invalid"
     assert list(real.iterdir()) == []
+
+
+def test_backup_manifest_and_checksums_use_posix_relative_paths(backup_dir):
+    manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["files"]
+    for entry in manifest["files"]:
+        assert "\\" not in entry["path"]
+        assert entry["path"].startswith("state/")
+    checksums = (backup_dir / "checksums.sha256").read_text(encoding="utf-8")
+    assert "\\" not in checksums
+

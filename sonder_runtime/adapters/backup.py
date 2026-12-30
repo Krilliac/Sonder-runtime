@@ -345,7 +345,7 @@ def create_backup(
             total_bytes += size
             files.append(
                 {
-                    "path": str(path.relative_to(staging)),
+                    "path": path.relative_to(staging).as_posix(),
                     "size": size,
                     "sha256": _sha256_file(path),
                     "classification": "private",
@@ -644,6 +644,48 @@ def _sqlite_backup_problems(path: Path, label: str) -> list[str]:
 def verify_backup(backup_dir: str | os.PathLike) -> list[str]:
     """Return a list of problems; an empty list means the backup verifies."""
     return _verify_directory(Path(backup_dir).expanduser())
+
+
+def recent_backup_runs(
+    limit: int = 10,
+    *,
+    operations: OperationsStore | None = None,
+    redact_paths: bool = False,
+) -> list[dict[str, object]]:
+    """Return recent backup runs recorded in ``OperationsStore`` via ``list_backup_runs``.
+
+    When ``operations`` is omitted and ``operations.db`` does not yet exist on
+    disk, returns ``[]`` without creating a fresh database file as a read side
+    effect. When ``redact_paths=True``, raw ``manifest_path`` filesystem paths
+    are replaced with a content-free ``has_manifest`` boolean.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise BackupError("backup run limit must be a positive integer")
+    bounded = min(limit, 500)
+    ops = operations
+    if ops is None:
+        db_path = Path(sonder_migrations.store_db_paths()["operations"])
+        if _is_link_or_junction(db_path) or not db_path.is_file():
+            return []
+        ops = OperationsStore(str(db_path))
+    runs = ops.list_backup_runs(limit=bounded)
+    if not redact_paths:
+        return [dict(row) for row in runs]
+    redacted: list[dict[str, object]] = []
+    for row in runs:
+        redacted.append(
+            {
+                "backup_id": row.get("backup_id"),
+                "started_at_utc": row.get("started_at_utc"),
+                "completed_at_utc": row.get("completed_at_utc"),
+                "status": row.get("status"),
+                "application_version": row.get("application_version"),
+                "has_manifest": bool(row.get("manifest_path")),
+                "total_bytes": row.get("total_bytes"),
+                "error_code": row.get("error_code"),
+            }
+        )
+    return redacted
 
 
 def _parse_created_at(value: object) -> datetime.datetime | None:

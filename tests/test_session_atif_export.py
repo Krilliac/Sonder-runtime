@@ -378,7 +378,9 @@ def test_mcp_session_export_atif_from_interactions(tmp_path, monkeypatch):
     assert doc["steps"][1]["metrics"]["prompt_tokens"] == 11
     assert doc["steps"][1]["metrics"]["completion_tokens"] == 3
     assert doc["steps"][1]["extra"]["tier"] == "code"
-    assert "metrics" not in doc["steps"][3]
+    assert doc["steps"][3]["metrics"]["extra"]["token_source"] == "estimated"
+    assert doc["steps"][3]["metrics"]["prompt_tokens"] >= 1
+    assert doc["steps"][3]["metrics"]["completion_tokens"] >= 1
     assert doc["extra"]["title"] == "parity demo"
     text = json.dumps(doc)
     assert parity.SECRET not in text and parity.PASSWORD not in text

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import hashlib
+import logging
 from threading import RLock
 from typing import Callable
 
@@ -28,6 +29,8 @@ from ...domain.compute_fabric import (
 )
 from ...domain.compute_profiles import profile_for
 from ..ports.jobs import JobIdentity, JobStatus
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,16 +275,40 @@ class ComputeFabricService:
             return replace(decision, inventory_scope=window.scope)
 
         if request.local_only or not request.allow_remote or request.placement_policy is PlacementPolicy.LOCAL_ONLY:
-            decision = assess(local=True)
+            local = True
         elif request.placement_policy is PlacementPolicy.RANK_ALL:
-            decision = assess()
+            local = None
         else:
-            decision = assess(local=False)
-            if decision.selected_node_id is None and request.allow_local_fallback:
-                decision = assess(local=True)
+            local = False
+        decision = assess(local=local)
+        if local is False and decision.selected_node_id is None and request.allow_local_fallback:
+            local = True
+            decision = assess(local=local)
         if decision.selected_node_id is None:
             self._observe_rejection(decision)
+            self._explain_rejection(request, now, local)
         return decision
+
+    def _explain_rejection(self, request: WorkloadRequest, now: datetime, local: bool | None) -> None:
+        """Describe the final capability window, without exporting node identities."""
+        try:
+            view = self._registry.explain_capability_placement(
+                required_capabilities=request.required_capabilities,
+                any_capabilities=request.any_capabilities,
+                any_capability_groups=request.any_capability_groups,
+                now=now, local=local, max_ids=32,
+            )
+            logger.info("Compute placement rejected", extra={
+                "placement_scope": "all" if local is None else ("local" if local else "remote"),
+                "configured_count": view["configured_count"],
+                "observed_count": view["observed_count"],
+                "candidate_count": view["candidate_count"],
+                "sampled_fresh_count": view["fresh_count"],
+                "truncated": view["truncated"],
+            })
+        except Exception:
+            # Diagnostics are best effort and cannot change a scheduling outcome.
+            return
 
     def _observe_rejection(self, decision: PlacementDecision) -> None:
         observe = getattr(self._metrics, "observe_compute_placement_rejection", None)

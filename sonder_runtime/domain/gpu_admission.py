@@ -16,6 +16,7 @@ network, a clock, the environment or any store:
 * whether a cold load fits under the host-memory floors
   (``host_memory_verdict``) and what a model not yet measured is expected to
   cost (``estimate_host_footprint``, ``select_footprint``);
+* which Orrery-MoE-8x1 cold-load placement fits (``select_orrery_8x1_placement``);
 * the order waiters are served in (``queue_order``);
 * whether a sent ``num_ctx`` matches the one the server reports
   (``check_effective_ctx``).
@@ -448,14 +449,19 @@ def expert_model_shape(model_info: Mapping[str, object] | None) -> ExpertModelSh
 
     blocks, width, heads = get("block_count"), get("embedding_length"), get("attention.head_count")
     experts = get("expert_count")
-    if not (blocks and width and heads and experts > 1):
+    active = get("expert_used_count")
+    if not (blocks and width and heads and 1 < experts <= 0xFFFFFFFF):
+        return None
+    # Zero is the existing unknown-active sentinel. An impossible pair
+    # invalidates the shape rather than reducing the admission estimate.
+    if active > experts:
         return None
     kv_heads = get("attention.head_count_kv") or heads
     key_length = get("attention.key_length") or width // heads
     value_length = get("attention.value_length") or key_length
     return ExpertModelShape(
         blocks, width, heads, kv_heads, key_length, value_length, experts,
-        get("expert_used_count"), get("expert_feed_forward_length"),
+        active, get("expert_feed_forward_length"),
         get("expert_shared_count"), get("expert_shared_feed_forward_length"),
         min(get("leading_dense_block_count"), blocks), get("feed_forward_length"),
         get("vocab_size"), get("context_length"))
@@ -610,6 +616,118 @@ def host_memory_verdict(
     if policy.on_host_floor is HostFloorMode.QUEUE:
         return Queued(reason, retry_after_seconds, detail)
     return Refused(reason, detail, retry_after_seconds, reading, footprint, tuple(evictable))
+
+
+
+class Orrery8x1Tier(enum.Enum):
+    BF16 = "BF16"
+    Q8_0 = "Q8_0"
+    Q4_K_M = "Q4_K_M"
+
+
+_MIB = 1 << 20
+_GIB = 1 << 30
+ORRERY_8X1_VRAM_LIMIT_BYTES = 14_848 * _MIB
+_ORRERY_8X1_FULL_BF16_MAX_CTX = 16_384
+_ORRERY_8X1_MAX_CTX = 32_768
+_ORRERY_8X1_HYBRID_MIN_COMMIT = 27 * _GIB
+_ORRERY_8X1_HYBRID_CACHE_MIB = 2_688
+_ORRERY_8X1_KV_BYTES_PER_TOKEN = 2 * 2 * 20 * 4 * 128  # F16 K+V, 20 layers, 4 KV heads
+_ORRERY_8X1_GPU_WORKSPACE = 1_280 * _MIB
+_ORRERY_8X1_HOST_RESERVE = 4 * _GIB
+_ORRERY_8X1_COMPANION_ALLOWANCE = 2 * (64 + 16) * _MIB
+_ORRERY_8X1_HEADER_ALLOWANCE = 8 * _MIB
+_ORRERY_8X1_DATA_PADDING = 532
+
+# Wave 28 Lane 08 tensor payload accounting for 6,505,782,291 total and
+# 2,353,421,331 active parameters (8 routed experts, top-2, one shared expert).
+# Values are always-on payload, routed payload, and tied embedding bytes.
+_ORRERY_8X1_WEIGHTS = {
+    Orrery8x1Tier.BF16: (1_939_436_236, 11_072_962_560, 134_217_728),
+    Orrery8x1Tier.Q8_0: (1_032_090_316, 5_882_511_360, 71_303_168),
+    Orrery8x1Tier.Q4_K_M: (626_143_948, 3_352_166_400, 55_050_240),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Orrery8x1Placement:
+    tier: Orrery8x1Tier
+    num_ctx: int
+    vram_bytes: int
+    cold_host_bytes: int
+    expert_cache_mib: int
+
+    @property
+    def offload_experts(self) -> bool:
+        return self.expert_cache_mib > 0
+
+
+def estimate_orrery_8x1_placement(
+    tier: Orrery8x1Tier, *, num_ctx: int, offload_experts: bool = False,
+) -> Orrery8x1Placement:
+    """Budget a single slot with 128-token batches and an F16 KV cache."""
+    if not isinstance(tier, Orrery8x1Tier):
+        raise ValueError("tier must be an Orrery8x1Tier")
+    if type(num_ctx) is not int or not 1 <= num_ctx <= _ORRERY_8X1_MAX_CTX:
+        raise ValueError("num_ctx must be an integer in 1..32768")
+    if type(offload_experts) is not bool or (offload_experts and tier is not Orrery8x1Tier.BF16):
+        raise ValueError("only BF16 supports the CPU expert placement")
+    dense, routed, embedding = _ORRERY_8X1_WEIGHTS[tier]
+    cache_mib = _ORRERY_8X1_HYBRID_CACHE_MIB if offload_experts else 0
+    vram = (dense + embedding + num_ctx * _ORRERY_8X1_KV_BYTES_PER_TOKEN
+            + _ORRERY_8X1_GPU_WORKSPACE + (cache_mib * _MIB if offload_experts else routed))
+    # Cold load charges the entire aligned GGUF image with a header budget.
+    # The hybrid runner also retains a second, private routed bank on the host.
+    host = (dense + routed + _ORRERY_8X1_DATA_PADDING + _ORRERY_8X1_HEADER_ALLOWANCE
+            + _ORRERY_8X1_COMPANION_ALLOWANCE + _ORRERY_8X1_HOST_RESERVE
+            + (routed if offload_experts else 0))
+    return Orrery8x1Placement(tier, num_ctx, vram, host, cache_mib)
+
+
+def select_orrery_8x1_placement(
+    *, num_ctx: int, gpu_free_bytes: int, host: HostMemoryReading | None,
+    available_tiers: Iterable[Orrery8x1Tier],
+) -> Orrery8x1Placement | None:
+    """Choose the highest-quality available tier that fits the cold-load budget.
+
+    BF16 uses full residency through 16K and CPU experts above 16K. The hybrid
+    row needs 27 GiB of enforced commit headroom. The cold-host estimates
+    already include the 4 GiB reserve. A missing reading admits no launch.
+    """
+    if type(num_ctx) is not int or not 1 <= num_ctx <= _ORRERY_8X1_MAX_CTX:
+        raise ValueError("num_ctx must be an integer in 1..32768")
+    if type(gpu_free_bytes) is not int or gpu_free_bytes < 0:
+        raise ValueError("gpu_free_bytes must be a non-negative integer")
+    tiers = frozenset(available_tiers)
+    if any(not isinstance(tier, Orrery8x1Tier) for tier in tiers):
+        raise ValueError("available_tiers must contain Orrery8x1Tier values")
+    if host is None:
+        return None
+    reading_bytes = (host.available_physical_bytes, host.total_physical_bytes,
+                     host.commit_available_bytes, host.commit_limit_bytes)
+    if type(host.commit_enforced) is not bool or any(
+        type(value) is not int or value < 0 for value in reading_bytes
+    ):
+        raise ValueError("host memory must contain non-negative integer byte counts and a boolean commit flag")
+    physical = min(host.available_physical_bytes, host.total_physical_bytes
+                   or host.available_physical_bytes)
+    commit = min(host.commit_available_bytes, host.commit_limit_bytes
+                 or host.commit_available_bytes)
+    vram = min(gpu_free_bytes, ORRERY_8X1_VRAM_LIMIT_BYTES)
+    for tier in Orrery8x1Tier:
+        if tier not in tiers:
+            continue
+        hybrid = tier is Orrery8x1Tier.BF16 and num_ctx > _ORRERY_8X1_FULL_BF16_MAX_CTX
+        placement = estimate_orrery_8x1_placement(tier, num_ctx=num_ctx, offload_experts=hybrid)
+        if placement.vram_bytes > vram or placement.cold_host_bytes > physical:
+            continue
+        commit_required = placement.cold_host_bytes
+        if hybrid:
+            commit_required = max(commit_required, _ORRERY_8X1_HYBRID_MIN_COMMIT)
+        if host.commit_enforced and commit_required > commit:
+            continue
+        return placement
+    return None
 
 
 def check_effective_ctx(sent: int | None, effective: int | None) -> CtxCheck:
